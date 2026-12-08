@@ -1510,7 +1510,7 @@ func peersVisibleToGUI(state State) []PeerState {
 						current.ConnectionPath = ""
 					}
 				}
-				overlayJournalHashes(&current, path)
+				overlayJournalHashes(&current, cfg, path)
 				out = append(out, annotateLimitedRelay(current))
 			}
 			return out
@@ -1539,20 +1539,31 @@ func peersVisibleToGUI(state State) []PeerState {
 	return out
 }
 
-func overlayJournalHashes(peer *PeerState, configPath string) {
+func overlayJournalHashes(peer *PeerState, cfg config.Config, configPath string) {
 	if peer == nil || strings.TrimSpace(configPath) == "" {
 		return
 	}
+	seen := map[string]struct{}{}
 	for i, folder := range peer.Metadata.Folders {
+		seen[folder.FolderID] = struct{}{}
 		hash := foldershare.JournalHash(configPath, folder.FolderID)
-		if hash == "" {
-			continue
-		}
-		if folder.LocalStateHash == "" || folder.LocalStateHash == emptyStateHash {
+		if hash != "" {
 			folder.LocalStateHash = hash
 		}
-		folder.InSync = folder.PeerStateHash != "" && folder.PeerStateHash == folder.LocalStateHash
+		folder.InSync = folder.PeerStateHash != "" && folder.LocalStateHash != "" && folder.PeerStateHash == folder.LocalStateHash
 		peer.Metadata.Folders[i] = folder
+	}
+	for _, folder := range cfg.Folders {
+		if folder.ID == "" {
+			continue
+		}
+		if _, ok := seen[folder.ID]; ok {
+			continue
+		}
+		peer.Metadata.Folders = append(peer.Metadata.Folders, PeerFolderMetadataStatus{
+			FolderID:       folder.ID,
+			LocalStateHash: foldershare.JournalHash(configPath, folder.ID),
+		})
 	}
 }
 

@@ -391,3 +391,23 @@ func TestResumeUsesTempBytesWhenStateHashIsStale(t *testing.T) {
 		t.Fatal("verified temp block was discarded after restart")
 	}
 }
+
+func TestMissingBlockDropsThePartialFile(t *testing.T) {
+	payload := bytes.Repeat([]byte("ab"), 32)
+	journal := journalForEntries(t, "shared", []Entry{entryFor("gone.bin", payload)})
+	server, pin := pinnedServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/sync-journal" {
+			http.ServeFile(w, r, journal)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	localRoot := t.TempDir()
+	Reconcile(localConfig(localRoot, server.URL, pin), filepath.Join(t.TempDir(), "local.json"), nil)
+	if _, err := os.Stat(filepath.Join(localRoot, "gone.bin.fse-sync-tmp")); !os.IsNotExist(err) {
+		t.Fatalf("partial temp left behind: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(localRoot, "gone.bin.fse-sync-state")); !os.IsNotExist(err) {
+		t.Fatalf("partial state left behind: %v", err)
+	}
+}

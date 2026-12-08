@@ -1,10 +1,13 @@
 package foldershare
 
 import (
+	"bytes"
 	"context"
+	"log"
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -136,5 +139,65 @@ func TestPeerPassesStayOnTheClockWhenADialIsSlow(t *testing.T) {
 	}
 	if starts[1].Sub(starts[0]) > 350*time.Millisecond || starts[2].Sub(starts[1]) > 350*time.Millisecond {
 		t.Fatalf("pass starts slipped: %v", starts)
+	}
+}
+
+func TestEveryFolderIsVisitedWhenTheFirstUsesItsBudget(t *testing.T) {
+	previousFn := passFn
+	previousOffline := passOffline
+	previousLive := passLive
+	previousDeadline := passDeadline
+	previousAsync := peerSyncAsync
+	var mu sync.Mutex
+	seen := map[string]int{}
+	passFn = func(ctx context.Context, _ config.Config, _ string, folder config.FolderConfig) (bool, map[string]bool) {
+		mu.Lock()
+		seen[folder.ID]++
+		mu.Unlock()
+		<-ctx.Done()
+		return true, map[string]bool{"neko": true}
+	}
+	passOffline = time.Second
+	passLive = 50 * time.Millisecond
+	passDeadline = 30 * time.Millisecond
+	peerSyncAsync = true
+	scheduleOnce = sync.Once{}
+	scheduleOn.Store(false)
+	t.Cleanup(func() {
+		passFn = previousFn
+		passOffline = previousOffline
+		passLive = previousLive
+		passDeadline = previousDeadline
+		peerSyncAsync = previousAsync
+		scheduleOn.Store(false)
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	root := t.TempDir()
+	StartSchedulers(ctx, t.TempDir(), func() config.Config {
+		return config.Config{Folders: []config.FolderConfig{
+			{ID: "fse-test", Path: root, Enabled: true, Mode: config.ModeSendReceive},
+			{ID: "live-1208b", Path: root, Enabled: true, Mode: config.ModeSendReceive},
+		}, Peers: []config.PeerConfig{{ID: "neko", APIKey: "secret"}}}
+	})
+	time.Sleep(250 * time.Millisecond)
+	cancel()
+	mu.Lock()
+	defer mu.Unlock()
+	if seen["fse-test"] == 0 || seen["live-1208b"] == 0 {
+		t.Fatalf("folder visits = %v", seen)
+	}
+}
+
+func TestDeferredLogDoesNotRepeatForTheSameFolder(t *testing.T) {
+	var buf bytes.Buffer
+	previous := log.Writer()
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(previous) })
+	deferLogAt.Delete("live-1208b\x00neko")
+	logDeferred("live-1208b", "neko")
+	logDeferred("live-1208b", "neko")
+	if strings.Count(buf.String(), "folder.sync.deferred") != 1 {
+		t.Fatalf("deferred lines = %q", buf.String())
 	}
 }

@@ -115,14 +115,13 @@ func (r *Libp2pDHTRouter) pingIdentity(pinger *ping.PingService, misses map[peer
 		if cm := r.host.ConnManager(); cm != nil {
 			cm.Protect(id, "fse-identity")
 		}
-		// A full link makes the ping late. The open streams are the proof the
-		// session is alive, and closing it here restarts every file.
-		if peerTransferring(r.host, id) {
+		// Recent bytes mean the peer is still there. A stuck stream with no
+		// ping and no fresh path is not a transfer; three misses close it.
+		if obs, ok := nat.DefaultPaths.Active(id.String()); ok && time.Since(obs.At) < 15*time.Second && peerTransferring(r.host, id) {
 			misses[id] = 0
-			nat.DefaultPaths.Touch(id.String())
 			continue
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		failed := false
 		select {
 		case result := <-pinger.Ping(ctx, id):

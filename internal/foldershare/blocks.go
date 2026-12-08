@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -204,10 +205,23 @@ func indexLocalBlocks(root string, byPath map[string]Entry) map[string]storedBlo
 	return out
 }
 
-func downloadFile(peer config.PeerConfig, folder config.FolderConfig, entry Entry, target string, locals map[string]storedBlock, progress func(network, completed int64)) (int, int, error) {
+var errRemoteGone = errors.New("remote file is gone")
+
+func discardPartial(target string) {
+	_ = os.Remove(target + ".fse-sync-tmp")
+	_ = os.Remove(target + ".fse-sync-state")
+}
+
+func downloadFile(ctx context.Context, peer config.PeerConfig, folder config.FolderConfig, entry Entry, target string, locals map[string]storedBlock, progress func(network, completed int64)) (int, int, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	var last error
 	attempts := 1 + len(fileRetryBackoff)
 	for attempt := 0; attempt < attempts; attempt++ {
+		if ctx.Err() != nil {
+			return 0, 0, ctx.Err()
+		}
 		if attempt > 0 {
 			delay := fileRetryBackoff[attempt-1]
 			structuredlog.Event("warn", "folder.sync.file_retry", "retrying file download", map[string]any{
@@ -219,21 +233,25 @@ func downloadFile(peer config.PeerConfig, folder config.FolderConfig, entry Entr
 			})
 			time.Sleep(delay)
 		}
-		fetched, reused, err := downloadFileOnce(peer, folder.ID, entry, target, locals, progress)
+		fetched, reused, err := downloadFileOnce(ctx, peer, folder.ID, entry, target, locals, progress)
 		if err == nil {
 			return fetched, reused, nil
+		}
+		if errors.Is(err, errRemoteGone) {
+			discardPartial(target)
+			return 0, 0, err
 		}
 		last = err
 	}
 	return 0, 0, last
 }
 
-func downloadFileOnce(peer config.PeerConfig, folderID string, entry Entry, target string, locals map[string]storedBlock, progress func(network, completed int64)) (int, int, error) {
+func downloadFileOnce(ctx context.Context, peer config.PeerConfig, folderID string, entry Entry, target string, locals map[string]storedBlock, progress func(network, completed int64)) (int, int, error) {
 	fail := func(err error) (int, int, error) { return 0, 0, err }
 	if entry.Size < 0 {
 		return fail(fmt.Errorf("download %s: negative size", entry.Path))
 	}
-	ready, err := ensureBlocks(peer, folderID, entry)
+	ready, err := ensureBlocks(ctx, peer, folderID, entry)
 	if err != nil {
 		return fail(err)
 	}
@@ -288,7 +306,10 @@ func downloadFileOnce(peer config.PeerConfig, folderID string, entry Entry, targ
 			})
 			continue
 		}
-		data, network, fetchErr := fetchBlock(peer, folderID, entry.Path, block, oldPath, locals)
+		if ctx.Err() != nil {
+			return fail(ctx.Err())
+		}
+		data, network, fetchErr := fetchBlock(ctx, peer, folderID, entry.Path, block, oldPath, locals)
 		if fetchErr != nil {
 			failed = fetchErr
 			continue
@@ -324,11 +345,11 @@ func downloadFileOnce(peer config.PeerConfig, folderID string, entry Entry, targ
 	return fetched, reused, nil
 }
 
-func ensureBlocks(peer config.PeerConfig, folderID string, entry Entry) (Entry, error) {
+func ensureBlocks(ctx context.Context, peer config.PeerConfig, folderID string, entry Entry) (Entry, error) {
 	if entry.Size == 0 || len(entry.Blocks) > 0 {
 		return entry, nil
 	}
-	body, err := peerBytes(peer, "/v1/folder-manifest?folder="+url.QueryEscape(folderID)+"&path="+url.QueryEscape(entry.Path), 64<<20)
+	body, err := peerBytes(ctx, peer, "/v1/folder-manifest?folder="+url.QueryEscape(folderID)+"&path="+url.QueryEscape(entry.Path), 64<<20)
 	if err != nil {
 		return entry, err
 	}
@@ -369,24 +390,24 @@ func validateBlocks(entry Entry) error {
 	return nil
 }
 
-func fetchBlock(peer config.PeerConfig, folderID, rel string, block FileBlock, oldPath string, locals map[string]storedBlock) ([]byte, int64, error) {
+func fetchBlock(ctx context.Context, peer config.PeerConfig, folderID, rel string, block FileBlock, oldPath string, locals map[string]storedBlock) ([]byte, int64, error) {
 	if src, ok := locals[block.Hash+":"+strconv.Itoa(block.Size)]; ok {
 		data, err := readFileRange(src.path, src.offset, src.size)
 		if err == nil && hashEquals(data, block.Hash) {
 			return data, 0, nil
 		}
 	}
-	if data, network, ok := trySubBlock(peer, folderID, rel, block, oldPath); ok {
+	if data, network, ok := trySubBlock(ctx, peer, folderID, rel, block, oldPath); ok {
 		return data, network, nil
 	}
-	data, err := fetchWholeBlock(peer, folderID, rel, block)
+	data, err := fetchWholeBlock(ctx, peer, folderID, rel, block)
 	if err != nil {
 		return nil, 0, err
 	}
 	return data, int64(len(data)), nil
 }
 
-func trySubBlock(peer config.PeerConfig, folderID, rel string, block FileBlock, oldPath string) ([]byte, int64, bool) {
+func trySubBlock(ctx context.Context, peer config.PeerConfig, folderID, rel string, block FileBlock, oldPath string) ([]byte, int64, bool) {
 	if oldPath == "" || block.Size <= SubBlockSize {
 		return nil, 0, false
 	}
@@ -398,7 +419,7 @@ func trySubBlock(peer config.PeerConfig, folderID, rel string, block FileBlock, 
 		return nil, 0, false
 	}
 	localSubs := SubHashes(old, SubBlockSize)
-	remoteSubs, err := fetchSubHashes(peer, folderID, rel, block)
+	remoteSubs, err := fetchSubHashes(ctx, peer, folderID, rel, block)
 	if err != nil || len(remoteSubs) != len(localSubs) {
 		return nil, 0, false
 	}
@@ -417,7 +438,7 @@ func trySubBlock(peer config.PeerConfig, folderID, rel string, block FileBlock, 
 	buf := append([]byte(nil), old...)
 	moved := 0
 	for _, i := range diff {
-		piece, err := fetchSubRange(peer, folderID, rel, block, i)
+		piece, err := fetchSubRange(ctx, peer, folderID, rel, block, i)
 		if err != nil || len(piece) != subLength(block.Size, i) {
 			return nil, 0, false
 		}
@@ -443,8 +464,8 @@ func subLength(blockSize, index int) int {
 	return SubBlockSize
 }
 
-func fetchWholeBlock(peer config.PeerConfig, folderID, rel string, block FileBlock) ([]byte, error) {
-	body, err := peerBytes(peer, blockURL(folderID, rel, block, -1), int64(block.Size))
+func fetchWholeBlock(ctx context.Context, peer config.PeerConfig, folderID, rel string, block FileBlock) ([]byte, error) {
+	body, err := peerBytes(ctx, peer, blockURL(folderID, rel, block, -1), int64(block.Size))
 	if err != nil {
 		return nil, err
 	}
@@ -457,13 +478,13 @@ func fetchWholeBlock(peer config.PeerConfig, folderID, rel string, block FileBlo
 	return body, nil
 }
 
-func fetchSubHashes(peer config.PeerConfig, folderID, rel string, block FileBlock) ([]string, error) {
+func fetchSubHashes(ctx context.Context, peer config.PeerConfig, folderID, rel string, block FileBlock) ([]string, error) {
 	endpoint := "/v1/folder-block-subhashes?folder=" + url.QueryEscape(folderID) +
 		"&path=" + url.QueryEscape(rel) +
 		"&index=" + strconv.Itoa(block.Index) +
 		"&blockSize=" + strconv.Itoa(TransferBlockSize) +
 		"&subSize=" + strconv.Itoa(SubBlockSize)
-	body, err := peerBytes(peer, endpoint, 1<<20)
+	body, err := peerBytes(ctx, peer, endpoint, 1<<20)
 	if err != nil {
 		return nil, err
 	}
@@ -474,8 +495,8 @@ func fetchSubHashes(peer config.PeerConfig, folderID, rel string, block FileBloc
 	return list.Hashes, nil
 }
 
-func fetchSubRange(peer config.PeerConfig, folderID, rel string, block FileBlock, sub int) ([]byte, error) {
-	return peerBytes(peer, blockURL(folderID, rel, block, sub), int64(subLength(block.Size, sub)))
+func fetchSubRange(ctx context.Context, peer config.PeerConfig, folderID, rel string, block FileBlock, sub int) ([]byte, error) {
+	return peerBytes(ctx, peer, blockURL(folderID, rel, block, sub), int64(subLength(block.Size, sub)))
 }
 
 func blockURL(folderID, rel string, block FileBlock, sub int) string {
@@ -489,12 +510,18 @@ func blockURL(folderID, rel string, block FileBlock, sub int) string {
 	return endpoint
 }
 
-func peerBytes(peer config.PeerConfig, endpoint string, limit int64) ([]byte, error) {
+func peerBytes(ctx context.Context, peer config.PeerConfig, endpoint string, limit int64) ([]byte, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if limit < 0 {
 		return nil, fmt.Errorf("negative read limit")
 	}
 	var body []byte
-	_, err := link.Dial(context.Background(), peer, func(ctx context.Context, base string, client *http.Client) error {
+	// The folder budget stops new files from starting. A block already in
+	// flight finishes, so a multi-block resume is not aborted mid-read.
+	dialCtx := context.Background()
+	_, err := link.Dial(dialCtx, peer, func(ctx context.Context, base string, client *http.Client) error {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+endpoint, nil)
 		if err != nil {
 			return err
@@ -505,6 +532,9 @@ func peerBytes(peer config.PeerConfig, endpoint string, limit int64) ([]byte, er
 			return err
 		}
 		defer resp.Body.Close()
+		if resp.StatusCode == http.StatusNotFound {
+			return errRemoteGone
+		}
 		if resp.StatusCode != http.StatusOK {
 			return fmt.Errorf("GET %s: %s", endpoint, resp.Status)
 		}

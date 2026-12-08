@@ -41,9 +41,11 @@ func startPeerSync(cfg config.Config, configPath string, folder config.FolderCon
 }
 
 var (
-	scheduleOnce sync.Once
-	scheduleOn   atomic.Bool
-	passDeadline = 22 * time.Second
+	scheduleOnce     sync.Once
+	scheduleOn       atomic.Bool
+	passDeadline     = 22 * time.Second
+	folderPassBudget = 2 * time.Second
+	folderTurn       atomic.Uint64
 	// passOffline and passLive are the production defaults. Tests shorten them.
 	passOffline = discovery.OfflineProbeInterval
 	passLive    = discovery.LiveProbeInterval
@@ -221,36 +223,119 @@ func peerLoop(ctx context.Context, configPath string, load func() config.Config)
 		exchangeIdentity(cfg, configPath)
 		_ = PersistIdentityPeers(configPath)
 		runMetadataCatchup()
-		passCtx, cancel := context.WithTimeout(ctx, passDeadline)
+		passStart := time.Now()
+		folders := schedulableFolders(cfg.Folders)
+		if n := len(folders); n > 1 {
+			turn := int(folderTurn.Add(1)-1) % n
+			folders = append(append([]config.FolderConfig{}, folders[turn:]...), folders[:turn]...)
+		}
+		// One folder may use the whole pass. Several folders take turns so a
+		// large folder cannot spend the pass before the others read a journal.
+		slice := passDeadline
+		if len(folders) > 1 && slice > folderPassBudget {
+			slice = folderPassBudget
+		}
+		deadline := passStart.Add(passDeadline)
 		live := false
 		connected := map[string]bool{}
 		seen := map[string]struct{}{}
-		for _, folder := range cfg.Folders {
-			if !folder.Enabled || folder.Path == "" || folder.Mode == config.ModeSendOnly {
-				continue
+		firstRound := true
+		for len(folders) > 0 && ctx.Err() == nil {
+			if !firstRound && !time.Now().Before(deadline) {
+				break
 			}
-			folderLive, touched := passFn(passCtx, cfg, configPath, folder)
-			if folderLive {
-				live = true
-			}
-			for id, ok := range touched {
-				seen[id] = struct{}{}
-				if ok {
-					connected[id] = true
+			for _, folder := range folders {
+				if ctx.Err() != nil {
+					break
+				}
+				budget := slice
+				if !firstRound {
+					if !time.Now().Before(deadline) {
+						break
+					}
+					if remain := time.Until(deadline); remain < budget {
+						budget = remain
+					}
+				}
+				if budget <= 0 {
+					break
+				}
+				passCtx, cancel := context.WithTimeout(ctx, budget)
+				folderLive, touched := passFn(passCtx, cfg, configPath, folder)
+				cancel()
+				if folderLive {
+					live = true
+				}
+				for id, ok := range touched {
+					seen[id] = struct{}{}
+					if ok {
+						connected[id] = true
+					}
 				}
 			}
+			firstRound = false
+			if len(folders) <= 1 {
+				break
+			}
 		}
-		cancel()
 		for id := range seen {
 			link.FinishPeerPass(id, connected[id])
 		}
+		// A wake queued during this pass must not start another one immediately.
+		select {
+		case <-peerWake:
+		default:
+		}
 		if live {
 			interval = passLive
+			next = passStart.Add(interval)
+			if !next.After(time.Now()) {
+				next = time.Now().Add(interval)
+			}
 		} else {
 			interval = passOffline
+			next = time.Now().Add(interval)
 		}
-		next = time.Now().Add(interval)
 	}
+}
+
+func peerSessionLive(peer config.PeerConfig) bool {
+	if _, ok := nat.DefaultPaths.Active(peer.ID); ok {
+		return true
+	}
+	if peer.DHTPeerID != "" {
+		if _, ok := nat.DefaultPaths.Active(peer.DHTPeerID); ok {
+			return true
+		}
+	}
+	return link.HasSession(peer.ID) || (peer.DHTPeerID != "" && link.HasSession(peer.DHTPeerID))
+}
+
+var deferLogAt sync.Map
+
+func logDeferred(folderID, peerID string) {
+	key := folderID + "\x00" + peerID
+	now := time.Now()
+	if previous, ok := deferLogAt.Load(key); ok {
+		if now.Sub(previous.(time.Time)) < 30*time.Second {
+			return
+		}
+	}
+	deferLogAt.Store(key, now)
+	structuredlog.Event("info", "folder.sync.deferred", "peer dial is waiting for the next interval", map[string]any{
+		"folder": folderID, "peer": peerID,
+	})
+}
+
+func schedulableFolders(folders []config.FolderConfig) []config.FolderConfig {
+	out := make([]config.FolderConfig, 0, len(folders))
+	for _, folder := range folders {
+		if !folder.Enabled || folder.Path == "" || folder.Mode == config.ModeSendOnly {
+			continue
+		}
+		out = append(out, folder)
+	}
+	return out
 }
 
 func runPeerSync(ctx context.Context, cfg config.Config, configPath string, folder config.FolderConfig) (bool, map[string]bool) {
@@ -259,6 +344,7 @@ func runPeerSync(ctx context.Context, cfg config.Config, configPath string, fold
 	}
 	live := false
 	touched := map[string]bool{}
+	noteFolderActive(configPath, folder.ID)
 	for _, peer := range peersFor(cfg, configPath, folder) {
 		if ctx.Err() != nil {
 			return live, touched
@@ -266,9 +352,10 @@ func runPeerSync(ctx context.Context, cfg config.Config, configPath string, fold
 		remote, remoteCursor, remoteStateHash, err := fetchRemoteJournal(ctx, configPath, peer, folder.ID)
 		if err != nil {
 			if errors.Is(err, link.ErrDialDeferred) {
-				structuredlog.Event("info", "folder.sync.deferred", "peer dial is waiting for the next interval", map[string]any{
-					"folder": folder.ID, "peer": peer.ID,
-				})
+				logDeferred(folder.ID, peer.ID)
+				if peerSessionLive(peer) {
+					live = true
+				}
 				continue
 			}
 			if errors.Is(err, link.ErrNoLibp2pAddress) {
@@ -302,7 +389,7 @@ func runPeerSync(ctx context.Context, cfg config.Config, configPath string, fold
 			continue
 		}
 		byPath := indexEntries(entries)
-		if err := applyRemote(peer, folder, byPath, remote); err != nil {
+		if err := applyRemote(ctx, peer, folder, byPath, remote); err != nil {
 			structuredlog.Event("error", "folder.sync.apply_failed", "some remote files were not applied", map[string]any{
 				"folder": folder.ID,
 				"peer":   peer.ID,
@@ -333,7 +420,7 @@ func runPeerSync(ctx context.Context, cfg config.Config, configPath string, fold
 		}
 		mu.Unlock()
 		touched[peer.ID] = true
-		if _, ok := nat.DefaultPaths.Active(peer.ID); ok {
+		if peerSessionLive(peer) {
 			live = true
 		}
 	}
