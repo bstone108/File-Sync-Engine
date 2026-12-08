@@ -18,10 +18,11 @@ import (
 )
 
 var (
-	rendezvousMu    sync.Mutex
-	rendezvousGroup string
-	discoverLogMu   sync.Mutex
-	discoverLogAt   = map[string]time.Time{}
+	rendezvousMu        sync.Mutex
+	rendezvousGroup     string
+	discoverLogMu       sync.Mutex
+	discoverLogAt       = map[string]time.Time{}
+	relayDiscoverLogGap = 30 * time.Second
 )
 
 // SetRendezvousGroup selects the DHT namespace both members of an identity
@@ -49,10 +50,15 @@ func logDiscoveredRelay(id string) {
 	}
 	discoverLogMu.Lock()
 	defer discoverLogMu.Unlock()
-	if last, ok := discoverLogAt[id]; ok && time.Since(last) < 10*time.Minute {
+	now := time.Now()
+	if last, ok := discoverLogAt["*"]; ok && now.Sub(last) < relayDiscoverLogGap {
 		return
 	}
-	discoverLogAt[id] = time.Now()
+	if last, ok := discoverLogAt[id]; ok && now.Sub(last) < 10*time.Minute {
+		return
+	}
+	discoverLogAt["*"] = now
+	discoverLogAt[id] = now
 	structuredlog.Event("info", "libp2p.relay.discover", "identified a hop relay", map[string]any{"peer": id})
 }
 

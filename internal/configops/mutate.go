@@ -8,7 +8,9 @@ import (
 	"strings"
 
 	"filesyncengine/internal/config"
+	"filesyncengine/internal/foldershare"
 	"filesyncengine/internal/link"
+	"filesyncengine/internal/metadatastore"
 	"filesyncengine/internal/peeridentity"
 )
 
@@ -457,11 +459,9 @@ func RemoveFolder(path, id string) error {
 }
 
 func removeFolderState(configPath string, cfg config.Config, id string) {
+	foldershare.DiscardFolder(configPath, id)
+	_ = os.RemoveAll(metadatastore.ConfiguredFolderStorePath(cfg, configPath, id))
 	dir := filepath.Dir(configPath)
-	matches, _ := filepath.Glob(filepath.Join(dir, "sync-journals", id+".json*"))
-	for _, match := range matches {
-		_ = os.Remove(match)
-	}
 	meta := strings.TrimSpace(cfg.Metadata.Path)
 	if meta == "" {
 		meta = filepath.Join(dir, "metadata")
@@ -469,6 +469,7 @@ func removeFolderState(configPath string, cfg config.Config, id string) {
 		meta = filepath.Join(dir, meta)
 	}
 	_ = os.RemoveAll(filepath.Join(meta, id+".badger"))
+	_ = os.RemoveAll(filepath.Join(meta, "by-folder", id+".badger"))
 }
 
 func splitEndpoint(endpoint string) (string, string, error) {

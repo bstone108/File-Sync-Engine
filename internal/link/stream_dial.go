@@ -273,6 +273,13 @@ func dialLibp2p(ctx context.Context, peer config.PeerConfig, do func(context.Con
 		return "", errNoStream
 	}
 	if !allowPeerDial(peer.ID, nat.DefaultPaths) {
+		// A new dial waits out the probe interval. An open session does not:
+		// every shared folder and config-sync still run on the live cadence.
+		if live {
+			if used, err := useOpenSession(ctx, peer, id, do); err == nil {
+				return used, nil
+			}
+		}
 		return "", errDialDeferred
 	}
 	logDialRole(peer.ID, mode, localClass, remoteClass)

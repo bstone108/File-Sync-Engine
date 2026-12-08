@@ -64,6 +64,10 @@ func TestRemoveFolderDeletesJournalAndMetadata(t *testing.T) {
 	if err := os.MkdirAll(badger, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	byFolder := filepath.Join(dir, "metadata", "by-folder", "photos.badger")
+	if err := os.MkdirAll(byFolder, 0o755); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(filepath.Join(badger, "MANIFEST"), []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -78,5 +82,8 @@ func TestRemoveFolderDeletesJournalAndMetadata(t *testing.T) {
 	}
 	if _, err := os.Stat(badger); !os.IsNotExist(err) {
 		t.Fatalf("metadata still present: %v", err)
+	}
+	if _, err := os.Stat(byFolder); !os.IsNotExist(err) {
+		t.Fatalf("by-folder metadata still present: %v", err)
 	}
 }

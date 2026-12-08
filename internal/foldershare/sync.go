@@ -152,6 +152,32 @@ func JournalPath(configPath, folderID string) string {
 	return filepath.Join(filepath.Dir(configPath), "sync-journals", safeID(folderID)+".json")
 }
 
+var discardedFolders sync.Map
+
+func folderKey(configPath, folderID string) string {
+	return configPath + "\x00" + folderID
+}
+
+// DiscardFolder deletes the on-disk journal and refuses to recreate it until
+// the folder is synced again. A remove that races a scan must not leave the
+// journal behind.
+func DiscardFolder(configPath, folderID string) {
+	if strings.TrimSpace(folderID) == "" {
+		return
+	}
+	discardedFolders.Store(folderKey(configPath, folderID), true)
+	mu := journalLock(configPath, folderID)
+	mu.Lock()
+	defer mu.Unlock()
+	path := JournalPath(configPath, folderID)
+	_ = os.Remove(path)
+	_ = os.Remove(path + ".tmp")
+}
+
+func noteFolderActive(configPath, folderID string) {
+	discardedFolders.Delete(folderKey(configPath, folderID))
+}
+
 func journalSnapshot(configPath, folderID string) string {
 	data, err := os.ReadFile(JournalPath(configPath, folderID))
 	if err != nil {
@@ -299,7 +325,10 @@ type transferJob struct {
 	target string
 }
 
-func applyRemote(peer config.PeerConfig, folder config.FolderConfig, byPath map[string]Entry, remote []Entry) error {
+func applyRemote(ctx context.Context, peer config.PeerConfig, folder config.FolderConfig, byPath map[string]Entry, remote []Entry) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	var jobs []transferJob
 	var mu sync.Mutex
 	var applyErr error
@@ -340,6 +369,7 @@ func applyRemote(peer config.PeerConfig, folder config.FolderConfig, byPath map[
 		if err := os.Rename(from, to); err != nil {
 			continue
 		}
+		discardPartial(from)
 		passMoves++
 		byPath[entry.Path] = entry
 		byPath[dest.Path] = dest
@@ -360,6 +390,7 @@ func applyRemote(peer config.PeerConfig, folder config.FolderConfig, byPath map[
 			continue
 		}
 		if entry.Deleted {
+			discardPartial(target)
 			err := os.Remove(target)
 			if err != nil && !os.IsNotExist(err) {
 				applyErr = errors.Join(applyErr, err)
@@ -403,13 +434,22 @@ func applyRemote(peer config.PeerConfig, folder config.FolderConfig, byPath map[
 	passWrites += outcome.writes
 	passFetched += outcome.fetched
 	for _, job := range jobs {
+		if ctx.Err() != nil {
+			break
+		}
+		select {
+		case <-ctx.Done():
+		case slots <- struct{}{}:
+		}
+		if ctx.Err() != nil {
+			break
+		}
 		wg.Add(1)
-		slots <- struct{}{}
 		go func(job transferJob) {
 			defer wg.Done()
 			defer func() { <-slots }()
 			var got int64
-			fetched, reused, err := downloadFile(peer, folder, job.entry, job.target, locals, func(network, completed int64) {
+			fetched, reused, err := downloadFile(ctx, peer, folder, job.entry, job.target, locals, func(network, completed int64) {
 				delta := completed - got
 				if delta < 0 {
 					delta = 0
@@ -426,6 +466,10 @@ func applyRemote(peer config.PeerConfig, folder config.FolderConfig, byPath map[
 			})
 			mu.Lock()
 			defer mu.Unlock()
+			if errors.Is(err, errRemoteGone) {
+				discardPartial(job.target)
+				return
+			}
 			if err != nil {
 				applyErr = errors.Join(applyErr, err)
 				structuredlog.Event("error", "folder.sync.file_failed", "remote file was not applied", map[string]any{
@@ -784,6 +828,9 @@ func indexEntries(entries []Entry) map[string]Entry {
 }
 
 func saveJournal(configPath, folderID string, byPath map[string]Entry) error {
+	if _, discarded := discardedFolders.Load(folderKey(configPath, folderID)); discarded {
+		return nil
+	}
 	previous, _ := loadJournalFile(configPath, folderID)
 	prevByPath := indexEntries(previous.Entries)
 	entries := make([]Entry, 0, len(byPath))

@@ -107,6 +107,70 @@ func TestPeerMetadataUsesTheJournalHash(t *testing.T) {
 	}
 }
 
+func TestPeerMetadataListsEverySharedFolder(t *testing.T) {
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "config.json")
+	cfg := config.Config{
+		NodeName: "kiki",
+		API:      config.APIConfig{Key: "secret"},
+		Folders: []config.FolderConfig{
+			{ID: "fse-test", Path: "/data/big", Enabled: true},
+			{ID: "live-1208b", Path: "/data/b", Enabled: true},
+		},
+		Peers: []config.PeerConfig{{ID: "neko", APIKey: "remote"}},
+	}
+	encoded, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(configPath, encoded, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	journal := filepath.Join(dir, "sync-journals", "live-1208b.json")
+	if err := os.MkdirAll(filepath.Dir(journal), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	body := []byte("{\"entries\":[{\"path\":\"a.txt\",\"sha256\":\"abc\",\"size\":4,\"blocks\":[{\"index\":0}]} ]}\n")
+	if err := os.WriteFile(journal, body, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	hash := foldershare.JournalHash(configPath, "live-1208b")
+	server := NewServer(State{
+		NodeName:   "kiki",
+		ConfigPath: configPath,
+		PeersState: []PeerState{{
+			ID: "neko", Status: "connected",
+			Metadata: PeerMetadataState{Folders: []PeerFolderMetadataStatus{{
+				FolderID: "fse-test", LocalStateHash: "old", PeerStateHash: "old", InSync: true,
+			}}},
+		}},
+	}, "secret")
+	req := httptest.NewRequest(http.MethodGet, "/v1/peers", nil)
+	req.Header.Set("X-FSE-API-Key", "secret")
+	w := httptest.NewRecorder()
+	server.Router().ServeHTTP(w, req)
+	var peers []PeerState
+	if err := json.Unmarshal(w.Body.Bytes(), &peers); err != nil {
+		t.Fatal(err)
+	}
+	if len(peers) != 1 {
+		t.Fatalf("peers = %+v", peers)
+	}
+	var found bool
+	for _, folder := range peers[0].Metadata.Folders {
+		if folder.FolderID != "live-1208b" {
+			continue
+		}
+		found = true
+		if folder.InSync || folder.LocalStateHash != hash {
+			t.Fatalf("folder = %+v", folder)
+		}
+	}
+	if !found {
+		t.Fatalf("folders = %+v", peers[0].Metadata.Folders)
+	}
+}
+
 func TestPeersRouteOmitsSelfStaleAndRemoved(t *testing.T) {
 	nat.DefaultPaths.Reset()
 	t.Cleanup(nat.DefaultPaths.Reset)

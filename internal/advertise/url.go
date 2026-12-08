@@ -85,12 +85,19 @@ func ResolveWithObservations(cfg config.Config, envOverride, detectedHost string
 
 func stalePrivatePin(saved, detectedHost string) bool {
 	savedHost := hostOf(saved)
-	detectedHost = strings.TrimSpace(detectedHost)
-	if savedHost == "" || detectedHost == "" || strings.EqualFold(savedHost, detectedHost) {
+	ip := net.ParseIP(savedHost)
+	if ip == nil || !ip.IsPrivate() || ip.IsLoopback() {
 		return false
 	}
-	ip := net.ParseIP(savedHost)
-	return ip != nil && (ip.IsPrivate() || ip.IsLoopback())
+	detectedHost = strings.TrimSpace(hostOf(detectedHost))
+	if detectedHost == "" {
+		detectedHost = strings.TrimSpace(detectedHost)
+	}
+	if detectedHost != "" && !strings.EqualFold(savedHost, detectedHost) {
+		return true
+	}
+	// The pinned LAN address is not on a local interface anymore.
+	return !hostOnInterface(ip)
 }
 
 func hostOf(raw string) string {
@@ -116,13 +123,14 @@ func structuredlogWarnPinned(saved, detected string) {
 }
 
 func resolve(cfg config.Config, envOverride, detectedHost string, obs Observations) (string, error) {
+	stalePin := false
 	if cfg.API.AdvertisePinned {
 		saved := strings.TrimSpace(cfg.API.AdvertiseURL)
-		if saved != "" && !ContainerInternalURL(saved) && !skipTailscale(saved) && !stalePrivatePin(saved, detectedHost) {
-			return Normalize(saved, cfg)
-		}
 		if stalePrivatePin(saved, detectedHost) {
+			stalePin = true
 			structuredlogWarnPinned(saved, detectedHost)
+		} else if saved != "" && !ContainerInternalURL(saved) && !skipTailscale(saved) {
+			return Normalize(saved, cfg)
 		}
 	}
 	for _, candidate := range explicitCandidates(envOverride) {
@@ -137,7 +145,7 @@ func resolve(cfg config.Config, envOverride, detectedHost string, obs Observatio
 		}
 		return Normalize(candidate, cfg)
 	}
-	if saved := strings.TrimSpace(cfg.API.AdvertiseURL); savedAdvertiseOK(saved) {
+	if saved := strings.TrimSpace(cfg.API.AdvertiseURL); !stalePin && savedAdvertiseOK(saved) {
 		return Normalize(saved, cfg)
 	}
 	if candidate, ok := publishedPortCandidate(detectedHost); ok && HostReachable(candidate) {

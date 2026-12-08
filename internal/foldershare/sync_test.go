@@ -1,6 +1,7 @@
 package foldershare
 
 import (
+	"context"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -95,7 +96,7 @@ func TestApplyRemoteCountsDeletesAndMoves(t *testing.T) {
 		{Path: "gone/x.txt", Deleted: true, Revision: 2},
 	}
 	folder := config.FolderConfig{ID: "shared", Path: root, Enabled: true, Mode: config.ModeSendReceive}
-	if err := applyRemote(config.PeerConfig{ID: "remote"}, folder, byPath, remote); err != nil {
+	if err := applyRemote(context.Background(), config.PeerConfig{ID: "remote"}, folder, byPath, remote); err != nil {
 		t.Fatal(err)
 	}
 	if stats.Moves != 1 || stats.Deletes != 1 || stats.Writes != 0 {
@@ -144,5 +145,56 @@ func TestReconcileSkipsPausedFolder(t *testing.T) {
 	Reconcile(cfg, configPath, func(string) bool { return true })
 	if _, err := os.Stat(JournalPath(configPath, "shared")); !os.IsNotExist(err) {
 		t.Fatalf("paused folder wrote a journal: %v", err)
+	}
+}
+
+func TestDiscardFolderRemovesTheJournalAndBlocksRewrite(t *testing.T) {
+	configPath := filepath.Join(t.TempDir(), "config.jsonc")
+	journal := JournalPath(configPath, "photos")
+	if err := os.MkdirAll(filepath.Dir(journal), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(journal, []byte("{}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	DiscardFolder(configPath, "photos")
+	if _, err := os.Stat(journal); !os.IsNotExist(err) {
+		t.Fatalf("journal still present: %v", err)
+	}
+	if err := saveJournal(configPath, "photos", map[string]Entry{"a.txt": {Path: "a.txt", Revision: 1}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(journal); !os.IsNotExist(err) {
+		t.Fatalf("discarded journal was rewritten: %v", err)
+	}
+	noteFolderActive(configPath, "photos")
+}
+
+func TestDeleteDropsThePartialDownload(t *testing.T) {
+	root := t.TempDir()
+	old := filepath.Join(root, "old.txt")
+	if err := os.WriteFile(old, []byte("same"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(old+".fse-sync-tmp", []byte{}, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(old+".fse-sync-state", []byte("{}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	folder := config.FolderConfig{ID: "shared", Path: root, Enabled: true, Mode: config.ModeSendReceive}
+	remote := []Entry{
+		{Path: "old.txt", Deleted: true, Revision: 2},
+		{Path: "renamed.txt", SHA256: "same-hash", Size: 4, Revision: 2},
+	}
+	byPath := map[string]Entry{"old.txt": {Path: "old.txt", SHA256: "same-hash", Size: 4, Revision: 1}}
+	if err := applyRemote(context.Background(), config.PeerConfig{ID: "neko"}, folder, byPath, remote); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(old + ".fse-sync-tmp"); !os.IsNotExist(err) {
+		t.Fatalf("partial temp still present: %v", err)
+	}
+	if _, err := os.Stat(old + ".fse-sync-state"); !os.IsNotExist(err) {
+		t.Fatalf("partial state still present: %v", err)
 	}
 }
