@@ -229,25 +229,53 @@ func peerLoop(ctx context.Context, configPath string, load func() config.Config)
 			turn := int(folderTurn.Add(1)-1) % n
 			folders = append(append([]config.FolderConfig{}, folders[turn:]...), folders[:turn]...)
 		}
-		budget := passDeadline
-		if budget > folderPassBudget {
-			budget = folderPassBudget
+		// One folder may use the whole pass. Several folders take turns so a
+		// large folder cannot spend the pass before the others read a journal.
+		slice := passDeadline
+		if len(folders) > 1 && slice > folderPassBudget {
+			slice = folderPassBudget
 		}
+		deadline := passStart.Add(passDeadline)
 		live := false
 		connected := map[string]bool{}
 		seen := map[string]struct{}{}
-		for _, folder := range folders {
-			passCtx, cancel := context.WithTimeout(ctx, budget)
-			folderLive, touched := passFn(passCtx, cfg, configPath, folder)
-			cancel()
-			if folderLive {
-				live = true
+		firstRound := true
+		for len(folders) > 0 && ctx.Err() == nil {
+			if !firstRound && !time.Now().Before(deadline) {
+				break
 			}
-			for id, ok := range touched {
-				seen[id] = struct{}{}
-				if ok {
-					connected[id] = true
+			for _, folder := range folders {
+				if ctx.Err() != nil {
+					break
 				}
+				budget := slice
+				if !firstRound {
+					if !time.Now().Before(deadline) {
+						break
+					}
+					if remain := time.Until(deadline); remain < budget {
+						budget = remain
+					}
+				}
+				if budget <= 0 {
+					break
+				}
+				passCtx, cancel := context.WithTimeout(ctx, budget)
+				folderLive, touched := passFn(passCtx, cfg, configPath, folder)
+				cancel()
+				if folderLive {
+					live = true
+				}
+				for id, ok := range touched {
+					seen[id] = struct{}{}
+					if ok {
+						connected[id] = true
+					}
+				}
+			}
+			firstRound = false
+			if len(folders) <= 1 {
+				break
 			}
 		}
 		for id := range seen {
