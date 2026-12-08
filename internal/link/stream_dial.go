@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -215,9 +216,14 @@ func dialLibp2p(ctx context.Context, peer config.PeerConfig, do func(context.Con
 	live := HasSession(peer.ID) || HasSession(id)
 	mode := nat.DialMode(localClass, remoteClass, live)
 	if !nat.ShouldDialNow(localClass, remoteClass, live) {
-		structuredlog.Event("info", "libp2p.dial.role", "this side accepts; the peer keeps the outbound session", map[string]any{
-			"peer": peer.ID, "mode": mode, "local": string(localClass), "remote": string(remoteClass),
-		})
+		if live {
+			if used, err := useOpenSession(ctx, peer, id, do); err == nil {
+				return used, nil
+			} else if err != nil && !errors.Is(err, errDialDeferred) {
+				return "", err
+			}
+		}
+		logAccept(peer.ID, mode, localClass, remoteClass)
 		return "", errDialDeferred
 	}
 	// Known addresses are dialed immediately. The DHT lookup runs beside them
@@ -237,7 +243,7 @@ func dialLibp2p(ctx context.Context, peer config.PeerConfig, do func(context.Con
 			case lookupCh <- lookupResult{direct: lookedDirect, circuits: lookedCircuits}:
 			default:
 			}
-			if !hadDirect && len(lookedDirect) > 0 {
+			if !hadDirect && len(lookedDirect) > 0 && rememberFreshDirect(id, lookedDirect) {
 				nat.NotifyNewDialAddrs()
 			}
 		}()
@@ -269,9 +275,7 @@ func dialLibp2p(ctx context.Context, peer config.PeerConfig, do func(context.Con
 	if !allowPeerDial(peer.ID, nat.DefaultPaths) {
 		return "", errDialDeferred
 	}
-	structuredlog.Event("info", "libp2p.dial.role", "dialing with the current reachability roles", map[string]any{
-		"peer": peer.ID, "mode": mode, "local": string(localClass), "remote": string(remoteClass),
-	})
+	logDialRole(peer.ID, mode, localClass, remoteClass)
 	var last error
 	try := func(kind string, addrs []string, limit time.Duration) (string, bool) {
 		if len(addrs) == 0 || ctx.Err() != nil {
@@ -359,6 +363,31 @@ func dialLibp2p(ctx context.Context, peer config.PeerConfig, do func(context.Con
 		return "", answered
 	}
 	return "", last
+}
+
+func useOpenSession(ctx context.Context, peer config.PeerConfig, id string, do func(context.Context, string, *http.Client) error) (string, error) {
+	if id == "" {
+		return "", errDialDeferred
+	}
+	session, err := discovery.OpenSession(id)
+	if err != nil {
+		return "", errDialDeferred
+	}
+	if err := do(ctx, discovery.StreamBaseURL, session.Client); err != nil {
+		return "", err
+	}
+	rememberDial(peer.ID, discovery.StreamBaseURL, session.Client)
+	if remote := session.CurrentRemote(); remote != "" {
+		NoteLiveSession(peer.ID, remote, false)
+		if peer.DHTPeerID != "" {
+			NoteLiveSession(peer.DHTPeerID, remote, false)
+		}
+		nat.DefaultPaths.Touch(peer.ID)
+		if peer.DHTPeerID != "" {
+			nat.DefaultPaths.Touch(peer.DHTPeerID)
+		}
+	}
+	return discovery.StreamBaseURL, nil
 }
 
 func dialStreamAddrs(parent, dialCtx context.Context, peer config.PeerConfig, id string, addrs []string, do func(context.Context, string, *http.Client) error) (string, error) {
@@ -492,6 +521,67 @@ func FinishPeerPass(peerID string, connected bool) {
 	peerDialBurst[peerID] = time.Time{}
 	peerDialMu.Unlock()
 }
+
+func logDialRole(peerID, mode string, local, remote nat.Class) {
+	if !logRoleAllowed(peerID+"\x00dial\x00"+mode, 30*time.Second) {
+		return
+	}
+	structuredlog.Event("info", "libp2p.dial.role", "dialing with the current reachability roles", map[string]any{
+		"peer": peerID, "mode": mode, "local": string(local), "remote": string(remote),
+	})
+}
+
+func logAccept(peerID, mode string, local, remote nat.Class) {
+	if !logRoleAllowed(peerID+"\x00"+mode, 30*time.Second) {
+		return
+	}
+	structuredlog.Event("info", "libp2p.dial.role", "this side accepts; the peer keeps the outbound session", map[string]any{
+		"peer": peerID, "mode": mode, "local": string(local), "remote": string(remote),
+	})
+}
+
+func logRoleAllowed(key string, every time.Duration) bool {
+	now := time.Now()
+	acceptLogMu.Lock()
+	defer acceptLogMu.Unlock()
+	last := acceptLogAt[key]
+	if !last.IsZero() && now.Sub(last) < every {
+		return false
+	}
+	if acceptLogAt == nil {
+		acceptLogAt = map[string]time.Time{}
+	}
+	acceptLogAt[key] = now
+	return true
+}
+
+var (
+	freshDirectMu sync.Mutex
+	freshDirect   = map[string]string{}
+)
+
+// rememberFreshDirect reports whether this lookup found direct addresses we
+// have not already woken a pass for. The same DHT answer must not schedule
+// another pass every time, or a throttled link spends itself on journal polls.
+func rememberFreshDirect(peerID string, addrs []string) bool {
+	if peerID == "" || len(addrs) == 0 {
+		return false
+	}
+	sort.Strings(addrs)
+	joined := strings.Join(addrs, "\n")
+	freshDirectMu.Lock()
+	defer freshDirectMu.Unlock()
+	if freshDirect[peerID] == joined {
+		return false
+	}
+	freshDirect[peerID] = joined
+	return true
+}
+
+var (
+	acceptLogMu sync.Mutex
+	acceptLogAt map[string]time.Time
+)
 
 func resetPeerDialSchedule() {
 	peerDialMu.Lock()

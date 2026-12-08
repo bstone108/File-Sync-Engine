@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/libp2p/go-libp2p/core/host"
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/libp2p/go-libp2p/p2p/protocol/holepunch"
@@ -21,7 +22,7 @@ import (
 // quicKeepalive is how often an open identity session is pinged. QUIC's own
 // keepalive is also 15s. Together they refresh a NAT or VPN mapping that
 // would otherwise drop a quiet UDP flow in about a minute.
-const quicKeepalive = 15 * time.Second
+const quicKeepalive = 5 * time.Second
 
 // StreamConnected reports a libp2p connection that is still open.
 func StreamConnected(peerID string) bool {
@@ -70,33 +71,91 @@ func (r *Libp2pDHTRouter) keepIdentitySessions() {
 	pinger := ping.NewPingService(r.host)
 	ticker := time.NewTicker(quicKeepalive)
 	defer ticker.Stop()
+	misses := map[peer.ID]int{}
 	for {
 		select {
 		case <-r.closed:
 			return
 		case <-ticker.C:
-			r.pingIdentity(pinger)
+			r.pingIdentity(pinger, misses)
 		}
 	}
 }
 
-func (r *Libp2pDHTRouter) pingIdentity(pinger *ping.PingService) {
+func peerTransferring(h host.Host, id peer.ID) bool {
+	if h == nil {
+		return false
+	}
+	for _, conn := range h.Network().ConnsToPeer(id) {
+		if conn == nil {
+			continue
+		}
+		for _, stream := range conn.GetStreams() {
+			if stream == nil {
+				continue
+			}
+			if stream.Protocol() != ping.ID {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (r *Libp2pDHTRouter) pingIdentity(pinger *ping.PingService, misses map[peer.ID]int) {
 	if r == nil || r.host == nil || pinger == nil {
 		return
 	}
+	seen := map[peer.ID]struct{}{}
 	for _, id := range r.host.Network().Peers() {
 		if !authenticatedDialbackPeer(id) {
 			continue
 		}
+		seen[id] = struct{}{}
 		if cm := r.host.ConnManager(); cm != nil {
 			cm.Protect(id, "fse-identity")
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		// A full link makes the ping late. The open streams are the proof the
+		// session is alive, and closing it here restarts every file.
+		if peerTransferring(r.host, id) {
+			misses[id] = 0
+			nat.DefaultPaths.Touch(id.String())
+			continue
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		failed := false
 		select {
-		case <-pinger.Ping(ctx, id):
+		case result := <-pinger.Ping(ctx, id):
+			if result.Error != nil {
+				failed = true
+			} else {
+				nat.DefaultPaths.Touch(id.String())
+			}
 		case <-ctx.Done():
+			failed = true
 		}
 		cancel()
+		if !failed {
+			misses[id] = 0
+			continue
+		}
+		misses[id]++
+		// Three quiet misses is about 15s. One late ping is not an outage.
+		if misses[id] < 3 {
+			continue
+		}
+		misses[id] = 0
+		for _, conn := range r.host.Network().ConnsToPeer(id) {
+			if conn != nil {
+				_ = conn.Close()
+			}
+		}
+		nat.NotifyDisconnected(id.String())
+	}
+	for id := range misses {
+		if _, ok := seen[id]; !ok {
+			delete(misses, id)
+		}
 	}
 }
 
