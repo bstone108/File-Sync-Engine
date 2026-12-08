@@ -24,6 +24,9 @@ func UpdateFile(path string, mutate func(*Config) error) error {
 		return err
 	}
 	if err := mutate(&cfg); err != nil {
+		if errors.Is(err, ErrUnchanged) {
+			return nil
+		}
 		return err
 	}
 	data, err := json.MarshalIndent(cfg, "", "  ")

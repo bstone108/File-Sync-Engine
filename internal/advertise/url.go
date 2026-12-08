@@ -15,6 +15,7 @@ import (
 
 	"filesyncengine/internal/config"
 	"filesyncengine/internal/routing"
+	"filesyncengine/internal/structuredlog"
 )
 
 // EnvVar overrides auto-detection. Set it at install or first start.
@@ -82,11 +83,46 @@ func ResolveWithObservations(cfg config.Config, envOverride, detectedHost string
 	return resolve(cfg, envOverride, detectedHost, obs)
 }
 
+func stalePrivatePin(saved, detectedHost string) bool {
+	savedHost := hostOf(saved)
+	detectedHost = strings.TrimSpace(detectedHost)
+	if savedHost == "" || detectedHost == "" || strings.EqualFold(savedHost, detectedHost) {
+		return false
+	}
+	ip := net.ParseIP(savedHost)
+	return ip != nil && (ip.IsPrivate() || ip.IsLoopback())
+}
+
+func hostOf(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	if !strings.Contains(raw, "://") {
+		raw = "https://" + raw
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	host := parsed.Hostname()
+	return host
+}
+
+func structuredlogWarnPinned(saved, detected string) {
+	structuredlog.Event("warn", "advertise.pin.stale", "pinned LAN advertise address does not match the detected address", map[string]any{
+		"pinned": saved, "detected": detected,
+	})
+}
+
 func resolve(cfg config.Config, envOverride, detectedHost string, obs Observations) (string, error) {
 	if cfg.API.AdvertisePinned {
 		saved := strings.TrimSpace(cfg.API.AdvertiseURL)
-		if saved != "" && !ContainerInternalURL(saved) && !skipTailscale(saved) {
+		if saved != "" && !ContainerInternalURL(saved) && !skipTailscale(saved) && !stalePrivatePin(saved, detectedHost) {
 			return Normalize(saved, cfg)
+		}
+		if stalePrivatePin(saved, detectedHost) {
+			structuredlogWarnPinned(saved, detectedHost)
 		}
 	}
 	for _, candidate := range explicitCandidates(envOverride) {

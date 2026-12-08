@@ -492,6 +492,7 @@ type PullOptions struct {
 	Peer                                 config.PeerConfig
 	BlockSources                         []StreamBlockSource
 	MetadataStore                        PullMetadataStore
+	FolderStateHash                      string
 	SnapshotStore                        SnapshotStore
 	MeshSettingsStore                    MeshSettingsApplyStore
 	SnapshotArchiveRoot                  string
@@ -723,6 +724,13 @@ func exchangeMetadataState(codec *protocol.Codec, opts PullOptions, peerID strin
 	summary, err := metadataSummaryForPeer(opts.MetadataStore, peerID, opts.FolderID)
 	if err != nil {
 		return 0, false, false, err
+	}
+	if summary.StateHash == "" {
+		if opts.FolderStateHash != "" {
+			summary.StateHash = opts.FolderStateHash
+		} else {
+			summary.StateHash = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+		}
 	}
 	stateMsg := &protocol.MetadataState{PeerID: opts.NodeID, Folders: []protocol.MetadataFolderSummary{summaryToProtocol(summary)}}
 	if err := codec.Write(protocol.Message{Type: protocol.MessageMetadataState, MetadataState: stateMsg}); err != nil {

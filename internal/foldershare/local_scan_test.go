@@ -63,7 +63,7 @@ func TestLocalIndexAdvancesWhilePeerDialIsStuck(t *testing.T) {
 	configPath := filepath.Join(t.TempDir(), "config.json")
 	dialPath := filepath.Join(t.TempDir(), "dial.json")
 	go func() {
-		_, _, _ = fetchRemoteJournal(context.Background(), dialPath, cfg.Peers[0], "shared")
+		_, _, _, _ = fetchRemoteJournal(context.Background(), dialPath, cfg.Peers[0], "shared")
 	}()
 	time.Sleep(50 * time.Millisecond)
 	if err := os.WriteFile(filepath.Join(root, "arrived.txt"), []byte("while-dialing"), 0o644); err != nil {
@@ -99,12 +99,12 @@ func TestPeerPassesStayOnTheClockWhenADialIsSlow(t *testing.T) {
 	previousAsync := peerSyncAsync
 	var mu sync.Mutex
 	var starts []time.Time
-	passFn = func(ctx context.Context, _ config.Config, _ string, _ config.FolderConfig) bool {
+	passFn = func(ctx context.Context, _ config.Config, _ string, _ config.FolderConfig) (bool, map[string]bool) {
 		mu.Lock()
 		starts = append(starts, time.Now())
 		mu.Unlock()
 		<-ctx.Done()
-		return false
+		return false, nil
 	}
 	passOffline = 200 * time.Millisecond
 	passDeadline = 40 * time.Millisecond

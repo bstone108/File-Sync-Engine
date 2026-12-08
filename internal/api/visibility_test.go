@@ -11,9 +11,101 @@ import (
 	"time"
 
 	"filesyncengine/internal/config"
+	"filesyncengine/internal/foldershare"
+	"filesyncengine/internal/link"
 	"filesyncengine/internal/nat"
 	"filesyncengine/internal/transferprogress"
 )
+
+func TestStoppedPeerShowsOffline(t *testing.T) {
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "config.json")
+	cfg := config.Config{
+		NodeName: "kiki",
+		API:      config.APIConfig{Key: "secret"},
+		Peers:    []config.PeerConfig{{ID: "neko", APIKey: "remote"}},
+	}
+	encoded, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(configPath, encoded, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link.MarkOffline("neko", true)
+	t.Cleanup(func() { link.MarkOffline("neko", false) })
+	server := NewServer(State{
+		NodeName:   "kiki",
+		ConfigPath: configPath,
+		PeersState: []PeerState{{ID: "neko", Status: "configured"}},
+	}, "secret")
+	req := httptest.NewRequest(http.MethodGet, "/v1/peers", nil)
+	req.Header.Set("X-FSE-API-Key", "secret")
+	w := httptest.NewRecorder()
+	server.Router().ServeHTTP(w, req)
+	var peers []PeerState
+	if err := json.Unmarshal(w.Body.Bytes(), &peers); err != nil {
+		t.Fatal(err)
+	}
+	if len(peers) != 1 || peers[0].Status != "offline" {
+		t.Fatalf("peers = %+v", peers)
+	}
+}
+
+func TestPeerMetadataUsesTheJournalHash(t *testing.T) {
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "config.json")
+	cfg := config.Config{
+		NodeName: "kiki",
+		API:      config.APIConfig{Key: "secret"},
+		Folders:  []config.FolderConfig{{ID: "docs", Path: "/data", Enabled: true}},
+		Peers:    []config.PeerConfig{{ID: "neko", APIKey: "remote"}},
+	}
+	encoded, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(configPath, encoded, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	journal := filepath.Join(dir, "sync-journals", "docs.json")
+	if err := os.MkdirAll(filepath.Dir(journal), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	body := []byte("{\"entries\":[{\"path\":\"a.txt\",\"sha256\":\"abc\",\"size\":4,\"blocks\":[{\"index\":0,\"offset\":0,\"size\":4,\"hash\":\"abc\"}]}]}\n")
+	if err := os.WriteFile(journal, body, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	hash := foldershare.JournalHash(configPath, "docs")
+	if hash == "" || hash == emptyStateHash {
+		t.Fatalf("journal hash = %s", hash)
+	}
+	server := NewServer(State{
+		NodeName:   "kiki",
+		ConfigPath: configPath,
+		PeersState: []PeerState{{
+			ID: "neko", Status: "connected",
+			Metadata: PeerMetadataState{Folders: []PeerFolderMetadataStatus{{
+				FolderID: "docs", LocalStateHash: emptyStateHash, PeerStateHash: hash,
+			}}},
+		}},
+	}, "secret")
+	req := httptest.NewRequest(http.MethodGet, "/v1/peers", nil)
+	req.Header.Set("X-FSE-API-Key", "secret")
+	w := httptest.NewRecorder()
+	server.Router().ServeHTTP(w, req)
+	var peers []PeerState
+	if err := json.Unmarshal(w.Body.Bytes(), &peers); err != nil {
+		t.Fatal(err)
+	}
+	if len(peers) != 1 || len(peers[0].Metadata.Folders) != 1 {
+		t.Fatalf("peers = %+v", peers)
+	}
+	folder := peers[0].Metadata.Folders[0]
+	if folder.LocalStateHash != hash || !folder.InSync || folder.PeerStateHash != hash {
+		t.Fatalf("metadata = %+v", folder)
+	}
+}
 
 func TestPeersRouteOmitsSelfStaleAndRemoved(t *testing.T) {
 	nat.DefaultPaths.Reset()

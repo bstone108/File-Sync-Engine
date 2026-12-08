@@ -439,17 +439,21 @@ func run(configPath string) {
 		if loaded, err := config.LoadFile(configPath); err == nil {
 			fresh = loaded
 		}
-		processMetadataReconciliation(context.Background(), apiServer, fresh, metadataStore, runtimeMetadataDialer(liveEndpointObservations, apistate.RoutingNetworkHints(fresh)))
+		processMetadataReconciliation(context.Background(), apiServer, fresh, configPath, metadataStore, runtimeMetadataDialer(liveEndpointObservations, apistate.RoutingNetworkHints(fresh)))
 	}
 	foldershare.SetMetadataCatchup(runMetadata)
-	foldershare.SetPeerFolderRecorder(func(peerID, folderID string, cursor int64, files int) {
+	foldershare.SetPeerFolderRecorder(func(peerID, folderID string, cursor int64, files int, hash string) {
 		if cursor < 0 {
 			cursor = 0
 		}
+		if hash == "" {
+			hash = foldershare.JournalHash(configPath, folderID)
+		}
 		if err := metadataStore.SavePeerFolderState(peerID, state.FolderSummary{
-			FolderID: folderID,
-			Cursor:   uint64(cursor),
-			Files:    files,
+			FolderID:  folderID,
+			Cursor:    uint64(cursor),
+			Files:     files,
+			StateHash: hash,
 		}); err != nil {
 			structuredlog.Event("warn", "metadata.peer.failed", "peer folder metadata was not saved", map[string]any{
 				"peer": peerID, "folder": folderID, "error": err.Error(),
@@ -738,12 +742,13 @@ type metadataReconciliationResult struct {
 
 type metadataReconciliationDialer = metadatareconcile.CatchupDialer
 
-func processMetadataReconciliation(ctx context.Context, server *api.Server, cfg config.Config, store state.JSONStore, dial metadataReconciliationDialer) metadataReconciliationResult {
+func processMetadataReconciliation(ctx context.Context, server *api.Server, cfg config.Config, configPath string, store state.JSONStore, dial metadataReconciliationDialer) metadataReconciliationResult {
 	result := metadatareconcile.ProcessCatchup(ctx, metadatareconcile.CatchupOptions{
-		Publisher: server,
-		Config:    cfg,
-		Store:     store,
-		Dial:      metadatareconcile.CatchupDialer(dial),
+		Publisher:  server,
+		Config:     cfg,
+		ConfigPath: configPath,
+		Store:      store,
+		Dial:       metadatareconcile.CatchupDialer(dial),
 	})
 	return metadataReconciliationResult{Started: result.Started, Completed: result.Completed, Failed: result.Failed}
 }

@@ -44,7 +44,7 @@ var (
 	scheduleOnce sync.Once
 	scheduleOn   atomic.Bool
 	passDeadline = 22 * time.Second
-	// passOffline and passLive are the production intervals. Tests shorten them.
+	// passOffline and passLive are the production defaults. Tests shorten them.
 	passOffline = discovery.OfflineProbeInterval
 	passLive    = discovery.LiveProbeInterval
 	passFn      = runPeerSync
@@ -53,21 +53,30 @@ var (
 )
 
 func init() {
-	nat.SetNewAddrHook(WakePeerPass)
+	nat.SetNewAddrHook(WakePeerPassNow)
 	nat.SetSessionHooks(func(peerID string) {
 		link.ForgetStreamSession(peerID)
 		link.ReleasePeer(peerID)
-		WakePeerPass()
+		link.MarkOffline(peerID, true)
+		WakePeerPassNow()
 	}, func(peerID, remote string, localInitiated bool) {
 		link.NoteLiveSession(peerID, remote, localInitiated)
+		link.MarkOffline(peerID, false)
 	})
 }
 
 func schedulerOn() bool { return scheduleOn.Load() }
 
-// WakePeerPass asks for a dial as soon as the current pass finishes.
-// A dropped connection and a new local file both use it.
+// WakePeerPass records that a pass should run on the normal probe interval.
+// It does not interrupt a wait, so journal polls cannot run faster than
+// 5s live or 60s offline.
 func WakePeerPass() {
+	peerDue.Store(true)
+}
+
+// WakePeerPassNow runs the next peer pass without waiting out the probe
+// interval. A disconnect and the first dial address use it.
+func WakePeerPassNow() {
 	peerDue.Store(true)
 	select {
 	case peerWake <- struct{}{}:
@@ -88,7 +97,12 @@ func SetIdentityExchange(fn func(config.PeerConfig)) {
 	identityExchange = fn
 }
 
-func exchangeIdentity(cfg config.Config) {
+func SyncIdentityNow() {
+	identityExchangeAt = time.Time{}
+	WakePeerPassNow()
+}
+
+func exchangeIdentity(cfg config.Config, configPath string) {
 	if identityExchange == nil || time.Since(identityExchangeAt) < 15*time.Second {
 		return
 	}
@@ -96,6 +110,7 @@ func exchangeIdentity(cfg config.Config) {
 	groups := access.EnabledGroupIDs(cfg)
 	fn := identityExchange
 	for _, peer := range cfg.Peers {
+		peer = withIdentityFromReplica(configPath, groups, peer)
 		if access.RoleFor(groups, peer.IdentityGroupID) != access.RoleIdentity {
 			continue
 		}
@@ -119,19 +134,19 @@ func runMetadataCatchup() {
 	go fn()
 }
 
-var notePeerFolderFn func(peerID, folderID string, cursor int64, files int)
+var notePeerFolderFn func(peerID, folderID string, cursor int64, files int, hash string)
 
 // SetPeerFolderRecorder stores a remote journal summary so /v1/peers metadata
 // shows the folder once the libp2p session has exchanged an index.
-func SetPeerFolderRecorder(fn func(peerID, folderID string, cursor int64, files int)) {
+func SetPeerFolderRecorder(fn func(peerID, folderID string, cursor int64, files int, hash string)) {
 	notePeerFolderFn = fn
 }
 
-func notePeerFolder(peerID, folderID string, cursor int64, files int) {
+func notePeerFolder(peerID, folderID string, cursor int64, files int, hash string) {
 	if notePeerFolderFn == nil || peerID == "" || folderID == "" {
 		return
 	}
-	notePeerFolderFn(peerID, folderID, cursor, files)
+	notePeerFolderFn(peerID, folderID, cursor, files, hash)
 }
 
 // StartSchedulers scans on its own clock and dials on a clock that does not
@@ -146,9 +161,11 @@ func StartSchedulers(ctx context.Context, configPath string, load func() config.
 	nat.SetSessionHooks(func(peerID string) {
 		link.ForgetStreamSession(peerID)
 		link.ReleasePeer(peerID)
-		WakePeerPass()
+		link.MarkOffline(peerID, true)
+		WakePeerPassNow()
 	}, func(peerID, remote string, localInitiated bool) {
 		link.NoteLiveSession(peerID, remote, localInitiated)
+		link.MarkOffline(peerID, false)
 	})
 	scheduleOnce.Do(func() {
 		scheduleOn.Store(true)
@@ -185,7 +202,7 @@ func peerLoop(ctx context.Context, configPath string, load func() config.Config)
 	interval := passOffline
 	var next time.Time
 	for {
-		if wait := time.Until(next); wait > 0 && !peerDue.Load() {
+		if wait := time.Until(next); wait > 0 {
 			timer := time.NewTimer(wait)
 			select {
 			case <-ctx.Done():
@@ -200,51 +217,65 @@ func peerLoop(ctx context.Context, configPath string, load func() config.Config)
 			return
 		}
 		peerDue.Store(false)
-		started := time.Now()
 		cfg := load()
-		exchangeIdentity(cfg)
+		exchangeIdentity(cfg, configPath)
+		_ = PersistIdentityPeers(configPath)
 		runMetadataCatchup()
 		passCtx, cancel := context.WithTimeout(ctx, passDeadline)
 		live := false
+		connected := map[string]bool{}
+		seen := map[string]struct{}{}
 		for _, folder := range cfg.Folders {
 			if !folder.Enabled || folder.Path == "" || folder.Mode == config.ModeSendOnly {
 				continue
 			}
-			if passFn(passCtx, cfg, configPath, folder) {
+			folderLive, touched := passFn(passCtx, cfg, configPath, folder)
+			if folderLive {
 				live = true
+			}
+			for id, ok := range touched {
+				seen[id] = struct{}{}
+				if ok {
+					connected[id] = true
+				}
 			}
 		}
 		cancel()
+		for id := range seen {
+			link.FinishPeerPass(id, connected[id])
+		}
 		if live {
 			interval = passLive
 		} else {
 			interval = passOffline
 		}
-		// Wakes can arrive on every DHT answer. A pass that just finished
-		// still waits out the probe interval so a throttled link is not
-		// spent on back-to-back journal polls.
-		if peerDue.Swap(false) && time.Since(started) >= interval {
-			next = time.Time{}
-			continue
-		}
-		next = started.Add(interval)
+		next = time.Now().Add(interval)
 	}
 }
 
-func runPeerSync(ctx context.Context, cfg config.Config, configPath string, folder config.FolderConfig) bool {
+func runPeerSync(ctx context.Context, cfg config.Config, configPath string, folder config.FolderConfig) (bool, map[string]bool) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	live := false
+	touched := map[string]bool{}
 	for _, peer := range peersFor(cfg, configPath, folder) {
 		if ctx.Err() != nil {
-			return live
+			return live, touched
 		}
-		remote, remoteCursor, err := fetchRemoteJournal(ctx, configPath, peer, folder.ID)
+		remote, remoteCursor, remoteStateHash, err := fetchRemoteJournal(ctx, configPath, peer, folder.ID)
 		if err != nil {
 			if errors.Is(err, link.ErrDialDeferred) {
-				// The gate already names the next attempt. Pushing it out
-				// here made every later pass miss the gate and never sync.
+				structuredlog.Event("info", "folder.sync.deferred", "peer dial is waiting for the next interval", map[string]any{
+					"folder": folder.ID, "peer": peer.ID,
+				})
+				continue
+			}
+			if errors.Is(err, link.ErrNoLibp2pAddress) {
+				link.ReleasePeer(peer.ID)
+				structuredlog.Event("info", "folder.sync.no_address", "peer has no libp2p address yet", map[string]any{
+					"folder": folder.ID, "peer": peer.ID,
+				})
 				continue
 			}
 			structuredlog.Event("error", "folder.sync.journal_failed", "remote journal was not read", map[string]any{
@@ -252,7 +283,7 @@ func runPeerSync(ctx context.Context, cfg config.Config, configPath string, fold
 				"peer":   peer.ID,
 				"error":  err.Error(),
 			})
-			link.FinishPeerPass(peer.ID, false)
+			touched[peer.ID] = false
 			continue
 		}
 		structuredlog.Event("info", "folder.sync.journal", "remote journal was read over the peer session", map[string]any{
@@ -261,13 +292,13 @@ func runPeerSync(ctx context.Context, cfg config.Config, configPath string, fold
 			"entries": len(remote),
 			"cursor":  remoteCursor,
 		})
-		notePeerFolder(peer.ID, folder.ID, remoteCursor, len(remote))
+		notePeerFolder(peer.ID, folder.ID, remoteCursor, len(remote), remoteStateHash)
 		mu := journalLock(configPath, folder.ID)
 		mu.Lock()
 		entries, loadErr := LoadJournal(configPath, folder.ID)
 		mu.Unlock()
 		if loadErr != nil {
-			link.FinishPeerPass(peer.ID, true)
+			touched[peer.ID] = true
 			continue
 		}
 		byPath := indexEntries(entries)
@@ -277,7 +308,7 @@ func runPeerSync(ctx context.Context, cfg config.Config, configPath string, fold
 				"peer":   peer.ID,
 				"error":  err.Error(),
 			})
-			link.FinishPeerPass(peer.ID, true)
+			touched[peer.ID] = true
 			continue
 		}
 		applied := map[string]Entry{}
@@ -301,12 +332,12 @@ func runPeerSync(ctx context.Context, cfg config.Config, configPath string, fold
 			})
 		}
 		mu.Unlock()
-		link.FinishPeerPass(peer.ID, true)
+		touched[peer.ID] = true
 		if _, ok := nat.DefaultPaths.Active(peer.ID); ok {
 			live = true
 		}
 	}
-	return live
+	return live, touched
 }
 
 var journalLocks sync.Map

@@ -131,6 +131,22 @@ func JournalIndex(configPath, folderID string) (live, verified, blocks int, byte
 	return live, verified, blocks, bytes, hex.EncodeToString(sum.Sum(nil)), true
 }
 
+// EmptyContentHash is sha256 of no bytes. An empty metadata store uses it.
+const EmptyContentHash = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+// JournalHash is the folder content hash. An empty scanned folder is the
+// empty-content hash so metadata exchange always has a state hash.
+func JournalHash(configPath, folderID string) string {
+	_, _, _, _, hash, ok := JournalIndex(configPath, folderID)
+	if ok && hash != "" {
+		return hash
+	}
+	if !JournalScanned(configPath, folderID) {
+		return ""
+	}
+	return EmptyContentHash
+}
+
 // JournalPath is the on-disk journal for folderID next to the daemon config.
 func JournalPath(configPath, folderID string) string {
 	return filepath.Join(filepath.Dir(configPath), "sync-journals", safeID(folderID)+".json")
@@ -520,13 +536,14 @@ func finishDownload(tmp, target string, entry Entry) error {
 	return os.Rename(tmp, target)
 }
 
-func fetchRemoteJournal(ctx context.Context, configPath string, peer config.PeerConfig, folderID string) ([]Entry, int64, error) {
+func fetchRemoteJournal(ctx context.Context, configPath string, peer config.PeerConfig, folderID string) ([]Entry, int64, string, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	var entries []Entry
 	after := peerCursor(configPath, folderID, peer.ID)
 	var remoteCursor int64
+	var remoteStateHash string
 	used, err := link.Dial(ctx, peer, func(ctx context.Context, base string, client *http.Client) error {
 		endpoint := base + "/v1/sync-journal?folder=" + url.QueryEscape(folderID) + "&afterCursor=" + strconv.FormatInt(after, 10)
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
@@ -545,19 +562,21 @@ func fetchRemoteJournal(ctx context.Context, configPath string, peer config.Peer
 		var body struct {
 			Entries []Entry `json:"entries"`
 			Cursor  int64   `json:"cursor"`
+			Hash    string  `json:"hash"`
 		}
 		if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
 			return err
 		}
 		entries = body.Entries
 		remoteCursor = body.Cursor
+		remoteStateHash = body.Hash
 		return nil
 	})
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, "", err
 	}
 	noteLinkDial(peer, used)
-	return entries, remoteCursor, nil
+	return entries, remoteCursor, remoteStateHash, nil
 }
 
 var (
@@ -598,6 +617,7 @@ func peersFor(cfg config.Config, configPath string, folder config.FolderConfig) 
 		if peer.APIKey == "" && peer.PeerSecret == "" {
 			continue
 		}
+		peer = withIdentityFromReplica(configPath, groups, peer)
 		role := access.RoleFor(groups, peer.IdentityGroupID)
 		if role == access.RoleIdentity {
 			if !remoteAdded(added, peer, folder.ID) {
@@ -615,6 +635,68 @@ func peersFor(cfg config.Config, configPath string, folder config.FolderConfig) 
 		logNoTargets(folder.ID)
 	}
 	return out
+}
+
+// withIdentityFromReplica fills identityGroupId and a missing DHT id from the
+// config-sync replica. Peers paired before identity groups were stored still
+// belong to the group the replica already lists.
+func withIdentityFromReplica(configPath string, groups []string, peer config.PeerConfig) config.PeerConfig {
+	if peer.IdentityGroupID != "" && peer.DHTPeerID != "" {
+		return peer
+	}
+	match, ok := configsync.MatchIdentityPeer(configPath, groups, peer.ID, peer.IdentityPublicKey, peer.DHTPeerID)
+	if !ok {
+		return peer
+	}
+	if peer.IdentityGroupID == "" {
+		peer.IdentityGroupID = match.GroupID
+	}
+	if peer.DHTPeerID == "" && match.DHTPeerID != "" {
+		peer.DHTPeerID = match.DHTPeerID
+	}
+	return peer
+}
+
+// PersistIdentityPeers writes replica identity fields onto paired peers that
+// are missing them. The write is skipped when nothing changed.
+func PersistIdentityPeers(configPath string) error {
+	cfg, err := config.LoadFile(configPath)
+	if err != nil {
+		return err
+	}
+	groups := access.EnabledGroupIDs(cfg)
+	if len(groups) == 0 {
+		return nil
+	}
+	changed := false
+	for i, peer := range cfg.Peers {
+		if peer.APIKey == "" && peer.PeerSecret == "" {
+			continue
+		}
+		next := withIdentityFromReplica(configPath, groups, peer)
+		if next.IdentityGroupID == peer.IdentityGroupID && next.DHTPeerID == peer.DHTPeerID {
+			continue
+		}
+		cfg.Peers[i].IdentityGroupID = next.IdentityGroupID
+		cfg.Peers[i].DHTPeerID = next.DHTPeerID
+		changed = true
+	}
+	if !changed {
+		return nil
+	}
+	return config.UpdateFile(configPath, func(loaded *config.Config) error {
+		if len(loaded.Peers) != len(cfg.Peers) {
+			return config.ErrUnchanged
+		}
+		for i := range loaded.Peers {
+			if loaded.Peers[i].ID != cfg.Peers[i].ID {
+				return config.ErrUnchanged
+			}
+			loaded.Peers[i].IdentityGroupID = cfg.Peers[i].IdentityGroupID
+			loaded.Peers[i].DHTPeerID = cfg.Peers[i].DHTPeerID
+		}
+		return nil
+	})
 }
 
 func remoteAdded(added map[string]map[string]struct{}, peer config.PeerConfig, folderID string) bool {

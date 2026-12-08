@@ -13,6 +13,7 @@ import (
 	"filesyncengine/internal/daemon"
 	"filesyncengine/internal/discovery"
 	"filesyncengine/internal/discoverycontrol"
+	"filesyncengine/internal/foldershare"
 	"filesyncengine/internal/peeridentity"
 	"filesyncengine/internal/routing"
 	"filesyncengine/internal/state"
@@ -138,10 +139,11 @@ type EventPublisher interface {
 }
 
 type CatchupOptions struct {
-	Publisher EventPublisher
-	Config    config.Config
-	Store     state.JSONStore
-	Dial      CatchupDialer
+	Publisher  EventPublisher
+	Config     config.Config
+	ConfigPath string
+	Store      state.JSONStore
+	Dial       CatchupDialer
 }
 
 // ProcessCatchup runs metadata-only reconciliation for configured peers whose
@@ -198,6 +200,7 @@ func ProcessCatchup(ctx context.Context, opts CatchupOptions) CatchupResult {
 				EncryptionLevel: opts.Config.Identity.EncryptionLevel,
 				PeerPublicKey:   peer.IdentityPublicKey,
 				MetadataStore:   opts.Store,
+				FolderStateHash: folderStateHash(opts, folder.ID),
 			}, peer.ID)
 			closeErr := stream.Close()
 			if err != nil {
@@ -230,6 +233,13 @@ func publish(publisher EventPublisher, event api.Event) {
 	if publisher != nil {
 		publisher.Publish(event)
 	}
+}
+
+func folderStateHash(opts CatchupOptions, folderID string) string {
+	if opts.ConfigPath == "" {
+		return ""
+	}
+	return foldershare.JournalHash(opts.ConfigPath, folderID)
 }
 
 func findConfigFolder(cfg config.Config, folderID string) (config.FolderConfig, bool) {

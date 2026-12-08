@@ -1781,3 +1781,47 @@ func runPipePull(t *testing.T, remoteRoot, localRoot string, blockSize int) Pull
 	}
 	return result
 }
+
+type emptyHashStore struct{}
+
+func (emptyHashStore) FolderSummary(folderID string) (state.FolderSummary, error) {
+	return state.FolderSummary{FolderID: folderID}, nil
+}
+
+func (emptyHashStore) PeerStateVector(string) (state.PeerStateVector, error) {
+	return state.PeerStateVector{}, nil
+}
+
+func (emptyHashStore) ApplyPeerFolderChanges(string, state.FolderChanges) error {
+	return nil
+}
+
+func TestEmptyMetadataStateSendsTheFolderHash(t *testing.T) {
+	client, server := net.Pipe()
+	defer client.Close()
+	defer server.Close()
+	got := make(chan string, 1)
+	go func() {
+		codec := protocol.NewCodec(server, server)
+		msg, err := codec.Read()
+		if err != nil {
+			got <- err.Error()
+			return
+		}
+		hash := ""
+		if msg.MetadataState != nil && len(msg.MetadataState.Folders) > 0 {
+			hash = msg.MetadataState.Folders[0].StateHash
+		}
+		_ = codec.Write(protocol.Message{Type: protocol.MessageMetadataChanges, MetadataChanges: &protocol.MetadataChanges{FolderID: "docs", StateHash: hash}})
+		got <- hash
+	}()
+	_, _, _, err := exchangeMetadataState(protocol.NewCodec(client, client), PullOptions{
+		NodeID: "kiki", FolderID: "docs", MetadataStore: emptyHashStore{}, FolderStateHash: "108d797cee05",
+	}, "neko")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hash := <-got; hash != "108d797cee05" {
+		t.Fatalf("state hash = %q", hash)
+	}
+}

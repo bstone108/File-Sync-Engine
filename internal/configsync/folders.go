@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 // AddedFolder is a folder an identity engine has created. Path stays on that
@@ -91,4 +92,59 @@ func addRemoteFolders(out map[string]map[string]struct{}, key string, folders []
 			set[id] = struct{}{}
 		}
 	}
+}
+
+// IdentityMatch is an identity-group peer learned from the config-sync replica.
+// Older paired peers have no identityGroupId in config.jsonc, but the replica
+// already lists them in the group.
+type IdentityMatch struct {
+	GroupID   string
+	DHTPeerID string
+}
+
+// MatchIdentityPeer reports the replica group and DHT id for a paired peer.
+// groupIDs are this engine's enabled identity groups. A match requires the
+// replica group to be one of them and the connection to name the peer.
+func MatchIdentityPeer(configPath string, groupIDs []string, peerID, publicKey, dhtID string) (IdentityMatch, bool) {
+	replica, ok := readReplica(configPath)
+	if !ok || !groupEnabled(groupIDs, replica.GroupID) {
+		return IdentityMatch{}, false
+	}
+	for id, conn := range replica.Connections {
+		if id == replica.InstanceID {
+			continue
+		}
+		if !connectionNamesPeer(conn, peerID, publicKey, dhtID) {
+			continue
+		}
+		match := IdentityMatch{GroupID: replica.GroupID, DHTPeerID: conn.DHTPeerID}
+		return match, true
+	}
+	return IdentityMatch{}, false
+}
+
+func groupEnabled(ids []string, groupID string) bool {
+	groupID = strings.TrimSpace(groupID)
+	if groupID == "" {
+		return false
+	}
+	for _, id := range ids {
+		if strings.TrimSpace(id) == groupID {
+			return true
+		}
+	}
+	return false
+}
+
+func connectionNamesPeer(conn Connection, peerID, publicKey, dhtID string) bool {
+	if dhtID != "" && conn.DHTPeerID == dhtID {
+		return true
+	}
+	if publicKey != "" && conn.DiscoveryID == publicKey {
+		return true
+	}
+	if peerID != "" && (conn.Label == peerID || conn.InstanceID == peerID) {
+		return true
+	}
+	return false
 }
