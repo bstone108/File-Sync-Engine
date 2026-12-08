@@ -205,45 +205,15 @@ func connectUnlimitedRelay(ctx context.Context, h host.Host, target peer.ID) err
 			continue
 		}
 		tried = true
-		dialCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
-		hopErr := h.Connect(dialCtx, hop)
-		if hopErr != nil {
-			cancel()
+		if err := dialUntilUnlimited(ctx, h, target, hop, circuit, prev); err != nil {
 			structuredlog.Event("warn", "libp2p.relay.limited", "skipping a limited relay for file transfer", map[string]any{
 				"peer":  target.String(),
 				"relay": hop.ID.String(),
-				"error": hopErr.Error(),
+				"error": err.Error(),
 			})
 			continue
 		}
-		for _, conn := range h.Network().ConnsToPeer(target) {
-			if conn != nil && conn.Stat().Limited {
-				_ = conn.Close()
-			}
-		}
-		h.Peerstore().SetAddrs(target, []ma.Multiaddr{circuit}, peerstore.TempAddrTTL)
-		err = h.Connect(dialCtx, peer.AddrInfo{ID: target, Addrs: []ma.Multiaddr{circuit}})
-		cancel()
-		if conn := unlimitedPeerConn(h, target); conn != nil {
-			addr := ""
-			if conn.RemoteMultiaddr() != nil {
-				addr = conn.RemoteMultiaddr().String()
-			}
-			h.Peerstore().AddAddrs(target, prev, peerstore.TempAddrTTL)
-			structuredlog.Event("info", "libp2p.relay.unlimited", "using an unlimited relay for file transfer", map[string]any{
-				"peer":  target.String(),
-				"relay": hop.ID.String(),
-				"addr":  addr,
-			})
-			return nil
-		}
-		fields := map[string]any{"peer": target.String(), "relay": hop.ID.String()}
-		if err != nil {
-			fields["error"] = err.Error()
-		} else {
-			fields["error"] = "circuit is still limited"
-		}
-		structuredlog.Event("warn", "libp2p.relay.limited", "skipping a limited relay for file transfer", fields)
+		return nil
 	}
 	if len(prev) > 0 && unlimitedPeerConn(h, target) == nil && len(h.Network().ConnsToPeer(target)) == 0 {
 		h.Peerstore().SetAddrs(target, prev, peerstore.TempAddrTTL)
@@ -257,6 +227,64 @@ func connectUnlimitedRelay(ctx context.Context, h host.Host, target peer.ID) err
 		return ErrLimitedRelay
 	}
 	return ErrLimitedRelay
+}
+
+// dialUntilUnlimited dials one relay until the circuit to target is not
+// limited, or the budget ends. Reserve can return before the relay will
+// forward a new circuit, and Connect will otherwise reuse the limited
+// connection that is already up. The loop stops when unlimitedPeerConn
+// sees that reservation, not after a fixed pause.
+func dialUntilUnlimited(ctx context.Context, h host.Host, target peer.ID, hop peer.AddrInfo, circuit ma.Multiaddr, prev []ma.Multiaddr) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	dialCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	var last error
+	for {
+		if conn := unlimitedPeerConn(h, target); conn != nil {
+			addr := ""
+			if conn.RemoteMultiaddr() != nil {
+				addr = conn.RemoteMultiaddr().String()
+			}
+			h.Peerstore().AddAddrs(target, prev, peerstore.TempAddrTTL)
+			structuredlog.Event("info", "libp2p.relay.unlimited", "using an unlimited relay for file transfer", map[string]any{
+				"peer":  target.String(),
+				"relay": hop.ID.String(),
+				"addr":  addr,
+			})
+			return nil
+		}
+		if dialCtx.Err() != nil {
+			if last == nil {
+				last = dialCtx.Err()
+			}
+			return last
+		}
+		if hopErr := h.Connect(dialCtx, hop); hopErr != nil {
+			return hopErr
+		}
+		for _, conn := range h.Network().ConnsToPeer(target) {
+			if conn != nil && conn.Stat().Limited {
+				_ = conn.Close()
+			}
+		}
+		h.Peerstore().SetAddrs(target, []ma.Multiaddr{circuit}, peerstore.TempAddrTTL)
+		last = h.Connect(dialCtx, peer.AddrInfo{ID: target, Addrs: []ma.Multiaddr{circuit}})
+		if conn := unlimitedPeerConn(h, target); conn != nil {
+			continue
+		}
+		if last == nil {
+			last = errors.New("circuit is still limited")
+		}
+		timer := time.NewTimer(20 * time.Millisecond)
+		select {
+		case <-dialCtx.Done():
+			timer.Stop()
+			return last
+		case <-timer.C:
+		}
+	}
 }
 
 func relayCircuit(raw string, target peer.ID) (peer.AddrInfo, ma.Multiaddr, error) {
