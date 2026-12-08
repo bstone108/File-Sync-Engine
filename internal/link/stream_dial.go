@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -566,6 +567,7 @@ func rememberFreshDirect(peerID string, addrs []string) bool {
 	if peerID == "" || len(addrs) == 0 {
 		return false
 	}
+	sort.Strings(addrs)
 	joined := strings.Join(addrs, "\n")
 	freshDirectMu.Lock()
 	defer freshDirectMu.Unlock()

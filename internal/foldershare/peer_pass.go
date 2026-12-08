@@ -220,7 +220,10 @@ func peerLoop(ctx context.Context, configPath string, load func() config.Config)
 		} else {
 			interval = passOffline
 		}
-		if peerDue.Swap(false) {
+		// Wakes can arrive on every DHT answer. A pass that just finished
+		// still waits out the probe interval so a throttled link is not
+		// spent on back-to-back journal polls.
+		if peerDue.Swap(false) && time.Since(started) >= interval {
 			next = time.Time{}
 			continue
 		}
