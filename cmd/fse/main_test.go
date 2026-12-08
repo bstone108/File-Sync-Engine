@@ -1602,7 +1602,7 @@ func TestProcessMetadataReconciliationRunsMetadataOnlyCatchupForLaggingPeer(t *t
 	apiServer := api.NewServer(api.State{PeersState: []api.PeerState{{ID: "peer-a", Status: "configured"}}}, "test-key")
 	dialed := 0
 
-	result := processMetadataReconciliation(context.Background(), apiServer, cfg, clientStore, func(ctx context.Context, peer config.PeerConfig, folder config.FolderConfig) (io.ReadWriteCloser, error) {
+	result := processMetadataReconciliation(context.Background(), apiServer, cfg, "", clientStore, func(ctx context.Context, peer config.PeerConfig, folder config.FolderConfig) (io.ReadWriteCloser, error) {
 		dialed++
 		client, serverConn := net.Pipe()
 		go func() {
