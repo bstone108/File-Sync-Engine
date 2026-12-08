@@ -333,7 +333,7 @@ func applyRemote(peer config.PeerConfig, folder config.FolderConfig, byPath map[
 			continue
 		}
 		current, ok := byPath[entry.Path]
-		if ok && current.Revision >= entry.Revision {
+		if ok && current.Revision >= entry.Revision && entryBytesMatch(folder.Path, entry) {
 			continue
 		}
 		target, ok := safeJoin(folder.Path, entry.Path)
@@ -658,6 +658,33 @@ func DirectoryHasFiles(root string) bool {
 		return fs.SkipAll
 	})
 	return found
+}
+
+func entryBytesMatch(root string, entry Entry) bool {
+	if !safeRel(entry.Path) {
+		return false
+	}
+	target, ok := safeJoin(root, entry.Path)
+	if !ok {
+		return false
+	}
+	info, err := os.Stat(target)
+	if entry.Deleted {
+		return os.IsNotExist(err)
+	}
+	return err == nil && !info.IsDir() && (entry.Size < 0 || info.Size() == entry.Size)
+}
+
+func entriesOnDisk(root string, remote []Entry) bool {
+	for _, entry := range remote {
+		if entry.Path == "" || !safeRel(entry.Path) {
+			continue
+		}
+		if !entryBytesMatch(root, entry) {
+			return false
+		}
+	}
+	return true
 }
 
 func indexEntries(entries []Entry) map[string]Entry {

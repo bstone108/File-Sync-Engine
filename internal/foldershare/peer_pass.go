@@ -293,8 +293,12 @@ func runPeerSync(ctx context.Context, cfg config.Config, configPath string, fold
 				"error":  err.Error(),
 			})
 		}
-		if remoteCursor > 0 && !(len(remote) == 0 && peerCursor(configPath, folder.ID, peer.ID) == 0) {
+		if remoteCursor > 0 && entriesOnDisk(folder.Path, remote) && !(len(remote) == 0 && peerCursor(configPath, folder.ID, peer.ID) == 0) {
 			rememberPeerCursor(configPath, folder.ID, peer.ID, remoteCursor)
+		} else if remoteCursor > 0 && len(remote) > 0 {
+			structuredlog.Event("warn", "folder.sync.incomplete", "remote journal was not stored because a file is missing on disk", map[string]any{
+				"folder": folder.ID, "peer": peer.ID, "cursor": remoteCursor,
+			})
 		}
 		mu.Unlock()
 		link.FinishPeerPass(peer.ID, true)

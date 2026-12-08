@@ -133,7 +133,7 @@ done
 EOF
 
 manifest() {
-  docker compose -f compose.yaml exec -T "$1" sh -c 'cd /data/shared && find . -type f | sort | xargs sha256sum'
+  docker compose -f compose.yaml exec -T "$1" sh -c 'cd /data/shared && find . -type f ! -name "*.fse-sync-tmp" | sort | xargs sha256sum'
 }
 
 echo "waiting for checksum convergence"
@@ -152,6 +152,9 @@ done
 elapsed=$(( $(date +%s) - start ))
 if [ "$ok" -ne 1 ]; then
   echo "checksums did not converge after ${elapsed}s" >&2
+  echo "---- counts ----" >&2
+  docker compose -f compose.yaml exec -T soak-a sh -c 'find /data/shared -type f ! -name "*.fse-sync-tmp" | wc -l' >&2 || true
+  docker compose -f compose.yaml exec -T soak-b sh -c 'find /data/shared -type f ! -name "*.fse-sync-tmp" | wc -l' >&2 || true
   echo "---- soak-a ----" >&2
   manifest soak-a | tail -n 20 >&2 || true
   echo "---- soak-b ----" >&2
