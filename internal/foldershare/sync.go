@@ -333,7 +333,10 @@ func applyRemote(peer config.PeerConfig, folder config.FolderConfig, byPath map[
 			continue
 		}
 		current, ok := byPath[entry.Path]
-		if ok && current.Revision >= entry.Revision && entryBytesMatch(folder.Path, entry) {
+		if ok && current.Revision > entry.Revision {
+			continue
+		}
+		if ok && current.Revision == entry.Revision && entryBytesMatch(folder.Path, entry) {
 			continue
 		}
 		target, ok := safeJoin(folder.Path, entry.Path)
