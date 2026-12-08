@@ -132,20 +132,19 @@ func HandleConfigSyncMerge(configPath string, raw json.RawMessage) (ConfigSyncMe
 	if local.GroupID != "" && req.Replica.GroupID != local.GroupID {
 		return ConfigSyncMergeResponse{}, fmt.Errorf("config sync group mismatch")
 	}
-	merged, stats := configsync.Merge(local, req.Replica)
-	if stats.EditsApplied > 0 {
-		if err := applyOwnRecord(configPath, merged); err != nil {
-			return ConfigSyncMergeResponse{}, err
+	saved, err := acceptRemoteReplica(store, local, req.Replica, func(merged *configsync.Replica, stats configsync.MergeStats) error {
+		if stats.EditsApplied > 0 {
+			if err := applyOwnRecord(configPath, *merged); err != nil {
+				return err
+			}
 		}
-	}
-	if err := executePendingOnboarding(context.Background(), configPath, &merged); err != nil {
+		return executePendingOnboarding(context.Background(), configPath, merged)
+	})
+	if err != nil {
 		return ConfigSyncMergeResponse{}, err
 	}
-	if err := store.Save(merged); err != nil {
-		return ConfigSyncMergeResponse{}, err
-	}
-	view := responseFrom(merged)
-	return ConfigSyncMergeResponse{ConfigSyncResponse: view, Replica: merged}, nil
+	view := responseFrom(saved)
+	return ConfigSyncMergeResponse{ConfigSyncResponse: view, Replica: saved}, nil
 }
 
 // ExchangeConfigSync pushes the local replica to a paired engine and saves the
@@ -168,11 +167,49 @@ func ExchangeConfigSync(ctx context.Context, configPath string, peer config.Peer
 	if err := json.Unmarshal(body, &remote); err != nil {
 		return err
 	}
-	merged, _ := configsync.Merge(local, remote.Replica)
-	if err := executePendingOnboarding(ctx, configPath, &merged); err != nil {
-		return err
+	// Merge into the replica on disk, not the snapshot taken before the POST.
+	// An edit queued while the request was in flight has to survive.
+	_, err = acceptRemoteReplica(store, local, remote.Replica, func(merged *configsync.Replica, _ configsync.MergeStats) error {
+		return executePendingOnboarding(ctx, configPath, merged)
+	})
+	return err
+}
+
+// acceptRemoteReplica folds remote into the replica currently on disk. Callers
+// that loaded a snapshot, did network work, then saved that snapshot used to
+// erase an edit queued in between.
+func acceptRemoteReplica(store *configsync.Store, announced, remote configsync.Replica, after func(*configsync.Replica, configsync.MergeStats) error) (configsync.Replica, error) {
+	return store.Update(func(current *configsync.Replica) error {
+		merged, stats := configsync.Merge(*current, remote)
+		keepNewerConnection(&merged, announced)
+		if after != nil {
+			if err := after(&merged, stats); err != nil {
+				return err
+			}
+		}
+		*current = merged
+		return nil
+	})
+}
+
+// keepNewerConnection keeps this engine's announcement when it is newer than
+// the one in the merged replica. The announcement is published into the
+// snapshot sent to the peer and may not be on disk yet.
+func keepNewerConnection(merged *configsync.Replica, announced configsync.Replica) {
+	if merged == nil {
+		return
 	}
-	return store.Save(merged)
+	conn, ok := announced.Connections[announced.InstanceID]
+	if !ok {
+		return
+	}
+	if merged.Connections == nil {
+		merged.Connections = map[string]configsync.Connection{}
+	}
+	existing := merged.Connections[announced.InstanceID]
+	if configsync.Compare(conn.Clock, existing.Clock) > 0 {
+		merged.Connections[announced.InstanceID] = conn
+	}
 }
 
 func executePendingOnboarding(ctx context.Context, configPath string, replica *configsync.Replica) error {

@@ -418,3 +418,37 @@ func TestConfigSyncPollDoesNotIssueAgainWhileClaimIsInFlight(t *testing.T) {
 		t.Fatalf("finished onboarding missing after poll: %+v", again.Onboarding)
 	}
 }
+
+func TestExchangeKeepsAnEditQueuedWhileThePostIsInFlight(t *testing.T) {
+	originPath := writeSyncConfig(t, "engine-a", "info")
+	targetPath := writeSyncConfig(t, "engine-c", "info")
+	if _, err := HandleConfigSync(originPath); err != nil {
+		t.Fatal(err)
+	}
+	targetView, err := HandleConfigSync(targetPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := openStore(originPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The exchange loaded this snapshot, then spent the POST on the network.
+	snapshot, err := store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := HandleConfigSyncEdit(originPath, json.RawMessage(`{"targetInstanceId":"`+targetView.LocalInstanceID+`","path":"logging.level","value":"debug"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := acceptRemoteReplica(store, snapshot, snapshot, nil); err != nil {
+		t.Fatal(err)
+	}
+	saved := syncReplica(t, originPath)
+	for _, edit := range saved.Pending {
+		if edit.TargetInstanceID == targetView.LocalInstanceID && edit.Path == "logging.level" && edit.Value == "debug" && edit.Status == configsync.StatusPending {
+			return
+		}
+	}
+	t.Fatalf("edit queued during the post was overwritten: %+v", saved.Pending)
+}

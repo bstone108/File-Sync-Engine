@@ -88,6 +88,9 @@ jobs:
 
   macos-desktop-wails-build:
     name: macOS native Wails desktop build (${{ matrix.arch }})
+    # A macos-15 job that never gets a runner is cancelled by GitHub after
+    # about 15 minutes, before any step runs. Raising timeout-minutes does
+    # not cover that queue. retry-starved-runners.yml reruns that case.
     runs-on: ${{ matrix.runner }}
     needs: test
     strategy:
