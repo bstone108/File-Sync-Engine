@@ -206,10 +206,7 @@ func (r *Libp2pDHTRouter) findPublicRelays(ctx context.Context) {
 			NoteDiscoveredRelay(addr)
 		}
 		if len(found.Addrs) > 0 {
-			structuredlog.Event("info", "libp2p.relay.discover", "discovered a public relay", map[string]any{
-				"peer":      found.ID.String(),
-				"addresses": relayDialAddrs(found),
-			})
+			logDiscoveredRelay(found.ID.String())
 		}
 	}
 }

@@ -3,6 +3,8 @@ package configops
 import (
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 
 	"filesyncengine/internal/config"
@@ -447,10 +449,26 @@ func RemoveFolder(path, id string) error {
 	for i, folder := range cfg.Folders {
 		if folder.ID == id {
 			cfg.Folders = append(cfg.Folders[:i], cfg.Folders[i+1:]...)
+			removeFolderState(path, cfg, id)
 			return save(path, cfg)
 		}
 	}
 	return fmt.Errorf("folder %q not found", id)
+}
+
+func removeFolderState(configPath string, cfg config.Config, id string) {
+	dir := filepath.Dir(configPath)
+	matches, _ := filepath.Glob(filepath.Join(dir, "sync-journals", id+".json*"))
+	for _, match := range matches {
+		_ = os.Remove(match)
+	}
+	meta := strings.TrimSpace(cfg.Metadata.Path)
+	if meta == "" {
+		meta = filepath.Join(dir, "metadata")
+	} else if !filepath.IsAbs(meta) {
+		meta = filepath.Join(dir, meta)
+	}
+	_ = os.RemoveAll(filepath.Join(meta, id+".badger"))
 }
 
 func splitEndpoint(endpoint string) (string, string, error) {

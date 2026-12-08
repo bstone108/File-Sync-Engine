@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"log"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -53,5 +54,26 @@ func TestConfiguredOutputFileReceivesStructuredEvents(t *testing.T) {
 	}
 	if !strings.Contains(string(data), `"event":"daemon.started"`) {
 		t.Fatalf("configured output file missing event: %s", data)
+	}
+}
+
+func TestLogRotationKeepsThePreviousFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "fse.jsonl")
+	if err := os.WriteFile(path, []byte("{\"event\":\"old\"}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	file, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rot := &rotatingFile{path: path, file: file, size: 1}
+	if err := rot.rotate(); err != nil {
+		t.Fatal(err)
+	}
+	_ = rot.Close()
+	prev, err := os.ReadFile(path + ".1")
+	if err != nil || !strings.Contains(string(prev), "old") {
+		t.Fatalf("rotated log = %q err=%v", prev, err)
 	}
 }

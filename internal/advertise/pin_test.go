@@ -7,7 +7,7 @@ import (
 	"filesyncengine/internal/config"
 )
 
-func TestPinnedAdvertiseURLIsNotReplaced(t *testing.T) {
+func TestPinnedPrivateAdvertiseYieldsToDetectedAddress(t *testing.T) {
 	cfg := config.Config{
 		NodeName: "kiki",
 		API: config.APIConfig{
@@ -17,11 +17,11 @@ func TestPinnedAdvertiseURLIsNotReplaced(t *testing.T) {
 			AdvertisePinned: true,
 		},
 	}
-	got, err := ResolveWithHost(cfg, "", "192.168.1.101")
+	got, err := ResolveWithHost(cfg, "", "192.168.86.15")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got != "https://192.168.86.154:22420" {
+	if got != "https://192.168.86.15:22420" {
 		t.Fatalf("advertise URL = %s", got)
 	}
 }

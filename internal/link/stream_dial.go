@@ -292,12 +292,14 @@ func dialLibp2p(ctx context.Context, peer config.PeerConfig, do func(context.Con
 			cancel = timeoutCancel
 		}
 		defer cancel()
-		structuredlog.Event("info", "libp2p.stream.dial", "dialing peer over a libp2p stream", map[string]any{
-			"peer":      peer.ID,
-			"dhtPeerId": id,
-			"path":      kind,
-			"addresses": addrs,
-		})
+		if logRoleAllowed(peer.ID+"\x00streamdial\x00"+kind, 30*time.Second) {
+			structuredlog.Event("info", "libp2p.stream.dial", "dialing peer over a libp2p stream", map[string]any{
+				"peer":      peer.ID,
+				"dhtPeerId": id,
+				"path":      kind,
+				"addresses": len(addrs),
+			})
+		}
 		used, err := dialStreamAddrs(ctx, dialCtx, peer, id, addrs, do)
 		if err == nil {
 			return used, true
@@ -432,6 +434,39 @@ func dialStreamAddrs(parent, dialCtx context.Context, peer config.PeerConfig, id
 
 var errNoStream = streamDialError("peer has no libp2p address")
 
+// ErrNoLibp2pAddress means the peer id is known but no dial address has been
+// learned yet. It must not arm the 60s offline gate.
+var ErrNoLibp2pAddress = errNoStream
+
+var (
+	offlineMu sync.Mutex
+	offline   = map[string]bool{}
+)
+
+// MarkOffline records that a peer session is down. A peer that has not been
+// tried yet stays unmarked so the GUI can still say configured.
+func MarkOffline(peerID string, down bool) {
+	peerID = strings.TrimSpace(peerID)
+	if peerID == "" {
+		return
+	}
+	offlineMu.Lock()
+	if down {
+		offline[peerID] = true
+	} else {
+		delete(offline, peerID)
+	}
+	offlineMu.Unlock()
+}
+
+// MarkedOffline reports a peer whose session ended or whose last dial failed.
+func MarkedOffline(peerID string) bool {
+	peerID = strings.TrimSpace(peerID)
+	offlineMu.Lock()
+	defer offlineMu.Unlock()
+	return offline[peerID]
+}
+
 // ErrDialDeferred means this offline peer was already tried inside the
 // 60 second redial interval. The first attempt is never deferred.
 var ErrDialDeferred = errors.New("peer dial is waiting for the offline interval")
@@ -520,6 +555,7 @@ func FinishPeerPass(peerID string, connected bool) {
 	peerDialNext[peerID] = time.Now().Add(interval)
 	peerDialBurst[peerID] = time.Time{}
 	peerDialMu.Unlock()
+	MarkOffline(peerID, !connected)
 }
 
 func logDialRole(peerID, mode string, local, remote nat.Class) {

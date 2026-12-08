@@ -1441,9 +1441,15 @@ func peersVisibleToGUI(state State) []PeerState {
 	if path := strings.TrimSpace(state.ConfigPath); path != "" {
 		if cfg, err := config.LoadFile(path); err == nil {
 			out := make([]PeerState, 0, len(cfg.Peers))
+			groups := access.EnabledGroupIDs(cfg)
 			for _, peer := range cfg.Peers {
 				if _, ok := self[peer.ID]; ok {
 					continue
+				}
+				if peer.DHTPeerID == "" {
+					if match, ok := configsync.MatchIdentityPeer(path, groups, peer.ID, peer.IdentityPublicKey, peer.DHTPeerID); ok {
+						peer.DHTPeerID = match.DHTPeerID
+					}
 				}
 				current := live[peer.ID]
 				current.ID = peer.ID
@@ -1475,31 +1481,36 @@ func peersVisibleToGUI(state State) []PeerState {
 					current.InboundClass = ""
 				}
 				current.ConnectionInitiator = link.SessionInitiator(peer.ID, peer.DHTPeerID)
-				path := reportedConnectionPath(activeConnectionPath(peer.ID, peer.DHTPeerID), current.Endpoint)
+				connPath := reportedConnectionPath(activeConnectionPath(peer.ID, peer.DHTPeerID), current.Endpoint)
 				if link.HasSession(peer.ID) || link.HasSession(peer.DHTPeerID) {
 					current.Status = "connected"
-					if path == "" {
+					if connPath == "" {
 						if remote := link.SessionRemote(peer.ID, peer.DHTPeerID); remote != "" {
 							classified := nat.Classify(remote)
 							if classified == "" {
 								classified = nat.PathDirect
 							}
-							path = string(classified)
+							connPath = string(classified)
 							nat.DefaultPaths.Observe(peer.ID, remote, classified)
 							if peer.DHTPeerID != "" {
 								nat.DefaultPaths.Observe(peer.DHTPeerID, remote, classified)
 							}
 						}
 					}
-					current.ConnectionPath = path
+					current.ConnectionPath = connPath
 				} else {
-					current.Status = "configured"
-					if path == string(nat.PathLimitedRelay) {
-						current.ConnectionPath = path
+					if link.MarkedOffline(peer.ID) || link.MarkedOffline(peer.DHTPeerID) {
+						current.Status = "offline"
+					} else {
+						current.Status = "configured"
+					}
+					if connPath == string(nat.PathLimitedRelay) {
+						current.ConnectionPath = connPath
 					} else {
 						current.ConnectionPath = ""
 					}
 				}
+				overlayJournalHashes(&current, path)
 				out = append(out, annotateLimitedRelay(current))
 			}
 			return out
@@ -1526,6 +1537,23 @@ func peersVisibleToGUI(state State) []PeerState {
 		out = append(out, annotateLimitedRelay(peer))
 	}
 	return out
+}
+
+func overlayJournalHashes(peer *PeerState, configPath string) {
+	if peer == nil || strings.TrimSpace(configPath) == "" {
+		return
+	}
+	for i, folder := range peer.Metadata.Folders {
+		hash := foldershare.JournalHash(configPath, folder.FolderID)
+		if hash == "" {
+			continue
+		}
+		if folder.LocalStateHash == "" || folder.LocalStateHash == emptyStateHash {
+			folder.LocalStateHash = hash
+		}
+		folder.InSync = folder.PeerStateHash != "" && folder.PeerStateHash == folder.LocalStateHash
+		peer.Metadata.Folders[i] = folder
+	}
 }
 
 func foreignPrivateEndpoint(address string) bool {
@@ -2099,7 +2127,7 @@ func (s *Server) handleSyncJournal(w http.ResponseWriter, r *http.Request) {
 	if entries == nil {
 		entries = []foldershare.Entry{}
 	}
-	writeJSON(w, map[string]any{"folder": folderID, "entries": entries, "cursor": cursor, "delta": delta})
+	writeJSON(w, map[string]any{"folder": folderID, "entries": entries, "cursor": cursor, "delta": delta, "hash": foldershare.JournalHash(state.ConfigPath, folderID)})
 }
 
 func (s *Server) handlePairExchange(w http.ResponseWriter, r *http.Request) {

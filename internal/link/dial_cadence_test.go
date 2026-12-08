@@ -12,6 +12,50 @@ import (
 	"filesyncengine/internal/nat"
 )
 
+func TestReleasePeerDialsAsSoonAsAnAddressExists(t *testing.T) {
+	forceDialGate = true
+	resetPeerDialSchedule()
+	t.Cleanup(func() {
+		forceDialGate = false
+		resetPeerDialSchedule()
+	})
+	FinishPeerPass("neko", false)
+	if allowPeerDial("neko", nat.DefaultPaths) {
+		t.Fatal("offline interval did not hold")
+	}
+	ReleasePeer("neko")
+	if !allowPeerDial("neko", nat.DefaultPaths) {
+		t.Fatal("a newly learned address stayed behind the offline interval")
+	}
+	FinishPeerPass("neko", false)
+	if !MarkedOffline("neko") {
+		t.Fatal("a failed pass left the peer configured")
+	}
+	FinishPeerPass("neko", true)
+	if MarkedOffline("neko") {
+		t.Fatal("a live session stayed offline")
+	}
+}
+
+func TestFinishPeerPassHoldsTheNextFolderUntilTheLiveInterval(t *testing.T) {
+	forceDialGate = true
+	resetPeerDialSchedule()
+	t.Cleanup(func() {
+		forceDialGate = false
+		resetPeerDialSchedule()
+	})
+	if !allowPeerDial("neko", nat.DefaultPaths) {
+		t.Fatal("first folder was deferred")
+	}
+	if !allowPeerDial("neko", nat.DefaultPaths) {
+		t.Fatal("second folder in the same pass was deferred")
+	}
+	FinishPeerPass("neko", true)
+	if allowPeerDial("neko", nat.DefaultPaths) {
+		t.Fatal("a later folder dialed after the pass was finished")
+	}
+}
+
 func TestOfflinePeerDialIsPromptThenSixtySeconds(t *testing.T) {
 	forceDialGate = true
 	resetPeerDialSchedule()

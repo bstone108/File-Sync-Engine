@@ -368,3 +368,26 @@ func TestPreferSubRangesKeepsSparseEdits(t *testing.T) {
 		t.Fatalf("modeled sparse transfer %.0f is not 8x smaller than %.0f", sparse, whole)
 	}
 }
+
+func TestResumeUsesTempBytesWhenStateHashIsStale(t *testing.T) {
+	payload := bytes.Repeat([]byte{'Z'}, TransferBlockSize)
+	entry := entryFor("big.bin", payload)
+	entry.SHA256 = "final-file"
+	dir := t.TempDir()
+	tmp := filepath.Join(dir, "big.bin.fse-sync-tmp")
+	if err := os.WriteFile(tmp, payload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	state := filepath.Join(dir, "big.bin.fse-sync-state")
+	raw, err := json.Marshal(partialState{SHA256: "while-writing", Size: int64(len(payload)) / 2, BlockSize: TransferBlockSize, Have: []int{0}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(state, raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	have := loadPartial(state, tmp, entry)
+	if _, ok := have[0]; !ok {
+		t.Fatal("verified temp block was discarded after restart")
+	}
+}

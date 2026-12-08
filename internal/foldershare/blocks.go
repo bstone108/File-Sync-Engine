@@ -556,18 +556,28 @@ func readFileRange(path string, offset int64, size int) ([]byte, error) {
 }
 
 func loadPartial(statePath, tmp string, entry Entry) map[int]struct{} {
+	claimed := map[int]struct{}{}
 	data, err := os.ReadFile(statePath)
-	if err != nil {
-		return map[int]struct{}{}
+	matched := false
+	if err == nil {
+		var stored partialState
+		if json.Unmarshal(data, &stored) == nil && stored.BlockSize == TransferBlockSize && stored.Size == entry.Size && strings.EqualFold(stored.SHA256, entry.SHA256) {
+			matched = true
+			for _, index := range stored.Have {
+				claimed[index] = struct{}{}
+			}
+		}
 	}
-	var stored partialState
-	if err := json.Unmarshal(data, &stored); err != nil || stored.BlockSize != TransferBlockSize || stored.Size != entry.Size || !strings.EqualFold(stored.SHA256, entry.SHA256) {
-		_ = os.Remove(statePath)
-		return map[int]struct{}{}
-	}
-	claimed := make(map[int]struct{}, len(stored.Have))
-	for _, index := range stored.Have {
-		claimed[index] = struct{}{}
+	if !matched {
+		info, statErr := os.Stat(tmp)
+		if statErr != nil {
+			return map[int]struct{}{}
+		}
+		for _, block := range entry.Blocks {
+			if block.Offset >= 0 && block.Size > 0 && block.Offset+int64(block.Size) <= info.Size() {
+				claimed[block.Index] = struct{}{}
+			}
+		}
 	}
 	return confirmPartial(tmp, entry.Blocks, claimed)
 }

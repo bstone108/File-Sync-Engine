@@ -41,4 +41,14 @@ func TestIdentityPeerIsATargetOnlyAfterAddingTheFolder(t *testing.T) {
 	if len(missing) != 0 {
 		t.Fatalf("unadded folder targets = %d", len(missing))
 	}
+	legacy := config.Config{
+		Identity: cfg.Identity,
+		Peers: []config.PeerConfig{{
+			ID: "neko", APIKey: "secret", IdentityPublicKey: "peer-public",
+		}},
+	}
+	got := peersFor(legacy, configPath, config.FolderConfig{ID: "shared", Path: "/data", Enabled: true, Mode: config.ModeSendReceive})
+	if len(got) != 1 || got[0].IdentityGroupID != "identity-a" || got[0].DHTPeerID == "" {
+		t.Fatalf("legacy peer = %+v", got)
+	}
 }
