@@ -2,6 +2,7 @@ package metadatareconcile
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -115,9 +116,11 @@ func RuntimeDialer(opts RuntimeDialerOptions) CatchupDialer {
 			}
 			stream, err := dialLibp2p(ctx, peer.DHTPeerID)
 			if err != nil {
-				structuredlog.Event("warn", "metadata.catchup.dial_failed", "metadata catch-up could not use the libp2p session", map[string]any{
-					"peer": peer.ID, "dhtPeerId": peer.DHTPeerID, "folder": folder.ID, "error": err.Error(),
-				})
+				if !errors.Is(err, discovery.ErrNoMetadataSession) {
+					structuredlog.Event("warn", "metadata.catchup.dial_failed", "metadata catch-up could not use the libp2p session", map[string]any{
+						"peer": peer.ID, "dhtPeerId": peer.DHTPeerID, "folder": folder.ID, "error": err.Error(),
+					})
+				}
 				return nil, err
 			}
 			return stream, nil
@@ -177,6 +180,9 @@ func ProcessCatchup(ctx context.Context, opts CatchupOptions) CatchupResult {
 			}
 			stream, err := opts.Dial(ctx, peer, folder)
 			if err != nil {
+				if errors.Is(err, discovery.ErrNoMetadataSession) {
+					continue
+				}
 				publish(opts.Publisher, api.Event{Type: "metadata.catchup.error", PeerID: peer.ID, FolderID: folder.ID, Message: err.Error()})
 				structuredlog.Event("warn", "metadata.catchup.failed", "metadata catch-up could not dial", map[string]any{
 					"peer": peer.ID, "folder": folder.ID, "error": err.Error(),

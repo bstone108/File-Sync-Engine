@@ -2,6 +2,7 @@ package discovery
 
 import (
 	"context"
+	"errors"
 	"io"
 	"sync"
 	"time"
@@ -17,6 +18,10 @@ import (
 // MetadataProtocol carries the streamsync metadata and block session.
 // It is the path used when a peer has no separate TCP stream endpoint.
 const MetadataProtocol = "/fse/metadata/1.0.0"
+
+// ErrNoMetadataSession means the libp2p connection is not up yet. Callers
+// retry on the next pass instead of logging a dial failure.
+var ErrNoMetadataSession = errors.New("libp2p session is not connected")
 
 type metadataServerFunc func(context.Context, io.ReadWriteCloser) error
 
@@ -71,7 +76,7 @@ func DialMetadata(ctx context.Context, peerID string) (io.ReadWriteCloser, error
 		return nil, err
 	}
 	if h.Network().Connectedness(pid) != network.Connected {
-		return nil, errNoAPIHost
+		return nil, ErrNoMetadataSession
 	}
 	dialCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()

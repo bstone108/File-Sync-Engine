@@ -290,7 +290,7 @@ func runPeerSync(ctx context.Context, cfg config.Config, configPath string, fold
 				"error":  err.Error(),
 			})
 		}
-		if remoteCursor > 0 {
+		if remoteCursor > 0 && !(len(remote) == 0 && peerCursor(configPath, folder.ID, peer.ID) == 0) {
 			rememberPeerCursor(configPath, folder.ID, peer.ID, remoteCursor)
 		}
 		mu.Unlock()
