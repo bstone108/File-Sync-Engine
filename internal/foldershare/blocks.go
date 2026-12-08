@@ -518,7 +518,10 @@ func peerBytes(ctx context.Context, peer config.PeerConfig, endpoint string, lim
 		return nil, fmt.Errorf("negative read limit")
 	}
 	var body []byte
-	_, err := link.Dial(ctx, peer, func(ctx context.Context, base string, client *http.Client) error {
+	// The folder budget stops new files from starting. A block already in
+	// flight finishes, so a multi-block resume is not aborted mid-read.
+	dialCtx := context.Background()
+	_, err := link.Dial(dialCtx, peer, func(ctx context.Context, base string, client *http.Client) error {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+endpoint, nil)
 		if err != nil {
 			return err
