@@ -296,25 +296,41 @@ func SelectDetected(ips []string) string {
 }
 
 func firstDetected(ips []string) string {
-	var lan, vpn, public []string
+	var lan192, lan, vpn, public []string
 	for _, raw := range ips {
 		ip := net.ParseIP(strings.TrimSpace(raw))
 		if ip == nil || !usableIP(ip) || routing.IsContainerBridgeIP(ip) {
 			continue
 		}
+		if ip.To4() == nil {
+			switch {
+			case isTailscaleIP(ip):
+				if !ExcludeTailscale() {
+					vpn = append(vpn, ip.String())
+				}
+			case ip.IsPrivate():
+				lan = append(lan, ip.String())
+			default:
+				public = append(public, ip.String())
+			}
+			continue
+		}
+		ip = ip.To4()
 		switch {
 		case isTailscaleIP(ip):
 			if ExcludeTailscale() {
 				continue
 			}
 			vpn = append(vpn, ip.String())
+		case ip[0] == 192 && ip[1] == 168:
+			lan192 = append(lan192, ip.String())
 		case ip.IsPrivate():
 			lan = append(lan, ip.String())
 		default:
 			public = append(public, ip.String())
 		}
 	}
-	for _, group := range [][]string{lan, vpn, public} {
+	for _, group := range [][]string{lan192, lan, vpn, public} {
 		if len(group) == 0 {
 			continue
 		}
@@ -459,6 +475,8 @@ func defaultInterfaceAddrs(includeLoopback bool) []hostAddr {
 		if !includeLoopback && iface.Flags&net.FlagLoopback != 0 {
 			continue
 		}
+		// Keep every other interface. Unraid's LAN address is on eth0 or br0
+		// inside a macvlan or host network, and a name filter was dropping it.
 		addrs, err := iface.Addrs()
 		if err != nil {
 			continue
@@ -501,7 +519,7 @@ func observedIPs() []string {
 		ips = append(ips, ip.String())
 	}
 	for _, addr := range listHostAddrs() {
-		if addr.IP == nil || routing.ContainerInterface(addr.Name) {
+		if addr.IP == nil {
 			continue
 		}
 		ips = append(ips, addr.IP.String())

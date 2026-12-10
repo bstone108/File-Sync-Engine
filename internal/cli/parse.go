@@ -73,6 +73,9 @@ type Options struct {
 	Destination string
 	Paths       []string
 	KeepLast    int
+	Everywhere  bool
+	DeleteFiles bool
+	Confirm     string
 }
 
 func Parse(args []string) (Options, error) {
@@ -576,6 +579,19 @@ func parseFolder(args []string) (Options, error) {
 	for i := 0; i < len(args); i++ {
 		if args[i] == "--mode" && i+1 < len(args) {
 			opts.Mode = args[i+1]
+			i++
+			continue
+		}
+		if args[i] == "--everywhere" {
+			opts.Everywhere = true
+			continue
+		}
+		if args[i] == "--delete-files" {
+			opts.DeleteFiles = true
+			continue
+		}
+		if args[i] == "--confirm" && i+1 < len(args) {
+			opts.Confirm = args[i+1]
 			i++
 			continue
 		}

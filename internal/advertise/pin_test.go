@@ -131,6 +131,30 @@ func TestStalePinWarningIsOnceUntilTheAddressChanges(t *testing.T) {
 	}
 }
 
+func TestBridgeNamedInterfaceStillDetectsTheLAN(t *testing.T) {
+	previousAddrs := listHostAddrs
+	previousRoute := readRouteTable
+	previousFIB := readFIB
+	previousDial := dialLocalSource
+	listHostAddrs = func() []hostAddr {
+		return []hostAddr{{Name: "br0", IP: net.ParseIP("192.168.86.15")}, {Name: "docker0", IP: net.ParseIP("172.17.0.1")}}
+	}
+	readRouteTable = func() ([]byte, error) {
+		return []byte("Iface Destination Gateway Flags RefCnt Use Metric Mask MTU Window IRTT\nbr0 00000000 0101A8C0 0003 0 0 0 00000000 0 0 0\n"), nil
+	}
+	readFIB = func() ([]byte, error) { return nil, os.ErrNotExist }
+	dialLocalSource = func(net.IP) net.IP { return nil }
+	t.Cleanup(func() {
+		listHostAddrs = previousAddrs
+		readRouteTable = previousRoute
+		readFIB = previousFIB
+		dialLocalSource = previousDial
+	})
+	if got := DetectHost(); got != "192.168.86.15" {
+		t.Fatalf("detected = %q", got)
+	}
+}
+
 func TestLinkLocalOnTheLoopbackInterfaceIsNotRemoteProof(t *testing.T) {
 	previous := listInterfaceAddrs
 	listInterfaceAddrs = func(includeLoopback bool) []hostAddr {

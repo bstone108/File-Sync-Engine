@@ -2,6 +2,7 @@ package apicontrol
 
 import (
 	"fmt"
+	"strings"
 
 	"filesyncengine/internal/api"
 	"filesyncengine/internal/config"
@@ -52,9 +53,26 @@ func HandleFolderCommand(configPath string, req api.FolderCommandRequest) (api.F
 		foldershare.RequestFullScan(req.ID)
 		foldershare.SyncIdentityNow()
 	case "remove":
-		if err := configops.RemoveFolder(configPath, req.ID); err != nil {
+		if strings.EqualFold(req.Scope, "everywhere") {
+			command, err := RemoveEverywhere(configPath, req.ID, req.DeleteFiles, req.Confirm)
+			if err != nil {
+				return api.FolderCommandResponse{}, err
+			}
+			message := "folder removed from sync on every identity engine; files stay on disk"
+			if req.DeleteFiles {
+				message = "folder removed from sync and its files deleted on every identity engine"
+			}
+			for _, result := range command.Applied {
+				if result.Detail != "" {
+					message += "; " + result.SecureDeletion + ": " + result.Detail
+				}
+			}
+			return api.FolderCommandResponse{Action: req.Action, ID: req.ID, Status: "accepted", Message: message}, nil
+		}
+		if err := RemoveLocalSync(configPath, req.ID); err != nil {
 			return api.FolderCommandResponse{}, err
 		}
+		return api.FolderCommandResponse{Action: req.Action, ID: req.ID, Status: "accepted", Message: "folder removed from sync on this device; files stay on disk; other engines are unchanged"}, nil
 	case "update":
 		if err := configops.UpdateFolderDetails(configPath, req.ID, configops.FolderUpdate{
 			Path:       req.Path,

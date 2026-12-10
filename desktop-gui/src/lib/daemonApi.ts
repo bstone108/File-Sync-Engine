@@ -124,6 +124,9 @@ export type FolderCommandRequest = {
   sharedWith?: string[];
   ignore?: string[];
   enabled?: boolean;
+  scope?: 'local' | 'everywhere';
+  deleteFiles?: boolean;
+  confirm?: string;
   [key: string]: unknown;
 };
 

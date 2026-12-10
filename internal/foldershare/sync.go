@@ -134,6 +134,23 @@ func JournalIndex(configPath, folderID string) (live, verified, blocks int, byte
 // EmptyContentHash is sha256 of no bytes. An empty metadata store uses it.
 const EmptyContentHash = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 
+// CanonicalStateHash treats a missing hash and the empty-content hash as the
+// same value so an unscanned folder is not a different state from an empty one.
+func CanonicalStateHash(hash string) string {
+	if hash == "" || strings.EqualFold(hash, EmptyContentHash) {
+		return EmptyContentHash
+	}
+	return strings.ToLower(hash)
+}
+
+// StateHashesMatch reports whether two folder hashes describe the same content.
+func StateHashesMatch(a, b string) bool {
+	if a == "" && b == "" {
+		return false
+	}
+	return CanonicalStateHash(a) == CanonicalStateHash(b)
+}
+
 // JournalHash is the folder content hash. An empty scanned folder is the
 // empty-content hash so metadata exchange always has a state hash.
 func JournalHash(configPath, folderID string) string {
@@ -172,6 +189,9 @@ func DiscardFolder(configPath, folderID string) {
 	path := JournalPath(configPath, folderID)
 	_ = os.Remove(path)
 	_ = os.Remove(path + ".tmp")
+	_ = os.Remove(path + ".cursors")
+	_ = os.Remove(path + ".cursors.tmp")
+	clearPeerCursors(configPath, folderID)
 }
 
 func noteFolderActive(configPath, folderID string) {
@@ -202,7 +222,10 @@ func reconcileFolder(cfg config.Config, configPath string, folder config.FolderC
 	}
 	if folder.Mode != config.ModeReceiveOnly {
 		if localScanDue(configPath, folder.ID) {
-			if err := absorbLocal(folder.Path, origin, byPath); err != nil {
+			if err := absorbLocal(folder.ID, folder.Path, origin, byPath); err != nil {
+				if errors.Is(err, errScanYield) {
+					return nil
+				}
 				return err
 			}
 			noteLocalScan(configPath, folder.ID)
@@ -224,8 +247,21 @@ func reconcileFolder(cfg config.Config, configPath string, folder config.FolderC
 	return nil
 }
 
-func absorbLocal(root, origin string, byPath map[string]Entry) error {
-	seen, err := scanFolder(root)
+var errScanYield = errors.New("scan yielded to a folder added at runtime")
+
+func scanYield(folderID string) bool {
+	journalMu.Lock()
+	defer journalMu.Unlock()
+	for id := range forceScan {
+		if id != folderID {
+			return true
+		}
+	}
+	return false
+}
+
+func absorbLocal(folderID, root, origin string, byPath map[string]Entry) error {
+	seen, err := scanFolder(folderID, root)
 	if err != nil {
 		return err
 	}
@@ -590,7 +626,7 @@ type scanned struct {
 	blocks []FileBlock
 }
 
-func scanFolder(root string) (map[string]scanned, error) {
+func scanFolder(folderID, root string) (map[string]scanned, error) {
 	info, err := os.Stat(root)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -605,12 +641,17 @@ func scanFolder(root string) (map[string]scanned, error) {
 		return nil, fmt.Errorf("folder path %s is not a directory", root)
 	}
 	out := map[string]scanned{}
+	seen := 0
 	err = filepath.Walk(root, func(path string, info os.FileInfo, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
 		if info.IsDir() {
 			return nil
+		}
+		seen++
+		if seen%32 == 0 && scanYield(folderID) {
+			return errScanYield
 		}
 		rel, err := filepath.Rel(root, path)
 		if err != nil {
