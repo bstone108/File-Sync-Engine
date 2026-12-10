@@ -291,6 +291,12 @@ type FolderCommandRequest struct {
 	SharedWith *[]string `json:"sharedWith,omitempty"`
 	Ignore     *[]string `json:"ignore,omitempty"`
 	Enabled    *bool     `json:"enabled,omitempty"`
+	// Scope is "local" or "everywhere". Everywhere removes the folder from
+	// sync on every identity engine. DeleteFiles is the only request that
+	// deletes file contents, and Confirm must be the folder id.
+	Scope       string `json:"scope,omitempty"`
+	DeleteFiles bool   `json:"deleteFiles,omitempty"`
+	Confirm     string `json:"confirm,omitempty"`
 }
 
 type FolderCommandResponse struct {
@@ -1327,6 +1333,31 @@ const emptyStateHash = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b
 // hot reload. The daemon adopts config only after a quiet period, which is
 // too late for the folder row the GUI shows as soon as an add is accepted.
 // Runtime progress stays attached to folders the daemon has already adopted.
+// peerHasFilesWeLack is true when a connected peer's folder hash is a real
+// content hash that this engine does not have yet. An empty hash on both
+// sides is not a missing-file signal.
+func peerHasFilesWeLack(state State, folderID, localHash string) bool {
+	local := foldershare.CanonicalStateHash(localHash)
+	for _, peer := range state.PeersState {
+		if peer.Status != "connected" {
+			continue
+		}
+		for _, folder := range peer.Metadata.Folders {
+			if folder.FolderID != folderID {
+				continue
+			}
+			remote := foldershare.CanonicalStateHash(folder.PeerStateHash)
+			if remote == foldershare.EmptyContentHash {
+				continue
+			}
+			if remote != local {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func foldersVisibleToGUI(state State) []FolderState {
 	if strings.TrimSpace(state.ConfigPath) == "" {
 		return state.FoldersState
@@ -1382,6 +1413,10 @@ func foldersVisibleToGUI(state State) []FolderState {
 				// another full hash of every folder on each refresh.
 				foldershare.RequestFullScan(folder.ID)
 			}
+		}
+		if peerHasFilesWeLack(state, folder.ID, current.Sync.LocalStateHash) && current.ProgressLabel == "Up to date" {
+			current.ProgressLabel = "Syncing"
+			current.SyncPercent = 0
 		}
 		if !current.Enabled {
 			current.Status = "paused"
@@ -1551,7 +1586,9 @@ func overlayJournalHashes(peer *PeerState, cfg config.Config, configPath string)
 		if hash != "" {
 			folder.LocalStateHash = hash
 		}
-		folder.InSync = folder.PeerStateHash != "" && folder.LocalStateHash != "" && folder.PeerStateHash == folder.LocalStateHash
+		folder.LocalStateHash = foldershare.CanonicalStateHash(folder.LocalStateHash)
+		folder.PeerStateHash = foldershare.CanonicalStateHash(folder.PeerStateHash)
+		folder.InSync = foldershare.StateHashesMatch(folder.PeerStateHash, folder.LocalStateHash)
 		peer.Metadata.Folders[i] = folder
 	}
 	for _, folder := range cfg.Folders {
@@ -1563,7 +1600,7 @@ func overlayJournalHashes(peer *PeerState, cfg config.Config, configPath string)
 		}
 		peer.Metadata.Folders = append(peer.Metadata.Folders, PeerFolderMetadataStatus{
 			FolderID:       folder.ID,
-			LocalStateHash: foldershare.JournalHash(configPath, folder.ID),
+			LocalStateHash: foldershare.CanonicalStateHash(foldershare.JournalHash(configPath, folder.ID)),
 		})
 	}
 }

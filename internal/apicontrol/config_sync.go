@@ -138,7 +138,10 @@ func HandleConfigSyncMerge(configPath string, raw json.RawMessage) (ConfigSyncMe
 				return err
 			}
 		}
-		return executePendingOnboarding(context.Background(), configPath, merged)
+		if err := executePendingOnboarding(context.Background(), configPath, merged); err != nil {
+			return err
+		}
+		return applyFolderCommands(configPath, merged)
 	})
 	if err != nil {
 		return ConfigSyncMergeResponse{}, err
@@ -170,7 +173,10 @@ func ExchangeConfigSync(ctx context.Context, configPath string, peer config.Peer
 	// Merge into the replica on disk, not the snapshot taken before the POST.
 	// An edit queued while the request was in flight has to survive.
 	_, err = acceptRemoteReplica(store, local, remote.Replica, func(merged *configsync.Replica, _ configsync.MergeStats) error {
-		return executePendingOnboarding(ctx, configPath, merged)
+		if err := executePendingOnboarding(ctx, configPath, merged); err != nil {
+			return err
+		}
+		return applyFolderCommands(configPath, merged)
 	})
 	return err
 }

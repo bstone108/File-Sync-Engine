@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -308,4 +309,15 @@ func cursorKey(configPath, folderID, peerID string) string {
 
 func cursorPath(configPath, folderID string) string {
 	return JournalPath(configPath, folderID) + ".cursors"
+}
+
+func clearPeerCursors(configPath, folderID string) {
+	prefix := configPath + "\x00" + folderID + "\x00"
+	journalMu.Lock()
+	defer journalMu.Unlock()
+	for key := range peerCursors {
+		if strings.HasPrefix(key, prefix) {
+			delete(peerCursors, key)
+		}
+	}
 }

@@ -167,6 +167,9 @@
   let theme: 'dark' | 'light' = 'dark';
   let folderRemoveConfirm = false;
   let folderRemoveArmed = false;
+  let folderRemoveEverywhere = false;
+  let folderDeleteFiles = false;
+  let folderDeleteConfirm = '';
   let bundledEngineInspection: BundledEngineInspection | null = null;
   let bundledEngineInspectionMessage = 'Bundled engine manifest has not been inspected.';
   let desktopPreferences: DesktopPreferences = { theme: 'system', density: 'comfortable', minimizeToTray: false, notificationsEnabled: true };
@@ -766,7 +769,19 @@
     const id = requireNonEmpty(folderFormID, 'Folder ID');
     const path = folderFormAction === 'remove' ? undefined : requireNonEmpty(folderFormPath, 'Folder path');
     const sharedWith = folderFormAction === 'remove' ? undefined : folderFormSharedWith.split(',').map((part) => part.trim()).filter((part) => part.length > 0);
-    return { action: folderFormAction, id, path, mode: folderFormMode, sharedWith };
+    if (folderFormAction === 'remove' && folderRemoveEverywhere && folderDeleteFiles && folderDeleteConfirm !== id) {
+      throw new Error(`Type the folder name ${id} to delete its files.`);
+    }
+    return {
+      action: folderFormAction,
+      id,
+      path,
+      mode: folderFormMode,
+      sharedWith,
+      scope: folderFormAction === 'remove' && folderRemoveEverywhere ? 'everywhere' as const : undefined,
+      deleteFiles: folderFormAction === 'remove' && folderRemoveEverywhere && folderDeleteFiles,
+      confirm: folderDeleteConfirm || undefined
+    };
   }
 
   function validateDiscoveryCommandForm() {
@@ -1417,18 +1432,31 @@
     });
   }
 
-  async function removeFolderFromEditor() {
+  async function removeFolderFromEditor(scope: 'local' | 'everywhere' = 'local') {
     if (!folderEditor) {
       return;
     }
     if (!folderEditorRemoveConfirm) {
       folderEditorRemoveConfirm = true;
+      folderRemoveEverywhere = false;
+      folderDeleteFiles = false;
+      folderDeleteConfirm = '';
       return;
     }
     const id = folderEditor.id;
+    if (scope === 'everywhere' && folderDeleteFiles && folderDeleteConfirm !== id) {
+      folderEditorMessage = `Type the folder name ${id} to delete its files.`;
+      return;
+    }
     folderEditorRemoveConfirm = false;
-    await runFolderEditor('folder remove', async () => sendFolderCommand(daemonConnectionSettings, { action: 'remove', id }));
-    if (!folderEditorMessage.toLowerCase().includes('fail') && !folderEditorMessage.toLowerCase().includes('not found')) {
+    await runFolderEditor('folder remove', async () => sendFolderCommand(daemonConnectionSettings, {
+      action: 'remove',
+      id,
+      scope,
+      deleteFiles: scope === 'everywhere' && folderDeleteFiles,
+      confirm: folderDeleteConfirm
+    }));
+    if (!folderEditorMessage.toLowerCase().includes('fail') && !folderEditorMessage.toLowerCase().includes('not found') && !folderEditorMessage.toLowerCase().includes('type the folder')) {
       folderEditor = null;
     }
   }
@@ -2026,10 +2054,22 @@
           <button type="button" data-testid="folder-editor-remove" on:click={removeFolderFromEditor} disabled={loading || !hasDaemonCredential}>Remove folder</button>
           <button type="button" on:click={() => { folderEditor = null; }}>Close</button>
         </div>
-        {#if folderEditorRemoveConfirm}
+        {#if folderEditorRemoveConfirm && folderEditor}
           <div class="confirm-dialog" role="dialog" data-testid="folder-editor-confirm">
-            <p>Stop sharing {folderEditor.id}? Files already on disk stay where they are.</p>
-            <button type="button" data-testid="folder-editor-confirm-remove" on:click={removeFolderFromEditor}>Remove folder</button>
+            <p>Remove local sync stops this device only. Its database, index, and cursors for {folderEditor.id} are deleted. Files stay on disk. Other engines are not changed.</p>
+            <button type="button" data-testid="folder-editor-confirm-remove" on:click={() => removeFolderFromEditor('local')}>Remove local sync</button>
+            <p>Remove from all locations stops syncing on every identity engine and deletes each engine's database, index, and cursors. Files stay on disk unless you also delete them.</p>
+            <label class="inline-choice">
+              <input type="checkbox" bind:checked={folderDeleteFiles} data-testid="folder-delete-files" />
+              Also delete the files
+            </label>
+            {#if folderDeleteFiles}
+              <label>
+                Type {folderEditor.id} to delete the files
+                <input bind:value={folderDeleteConfirm} data-testid="folder-delete-confirm" autocomplete="off" />
+              </label>
+            {/if}
+            <button type="button" data-testid="folder-editor-remove-everywhere" on:click={() => removeFolderFromEditor('everywhere')}>Remove from all locations</button>
           </div>
         {/if}
         <p class="operation-status" data-testid="folder-edit-status">{folderEditorMessage}</p>
@@ -2281,12 +2321,24 @@
       <button type="button" data-testid="folder-submit" on:click={submitFolderForm} disabled={loading || !hasDaemonCredential}>Submit folder command</button>
       {#if folderRemoveConfirm}
         <div class="confirm-dialog" role="dialog" aria-labelledby="folder-remove-title" data-testid="destructive-confirm">
-          <h3 id="folder-remove-title">Remove folder {folderFormID || 'without an id'}?</h3>
-          <p>This asks the selected engine to stop sharing that folder. Files already on disk are left in place.</p>
+          <h3 id="folder-remove-title">Remove {folderFormID || 'this folder'} from sync?</h3>
+          <p>Remove local sync stops this device only and deletes its database, index, and cursors. Files stay on disk. Other engines are not changed.</p>
           <div class="lifecycle-actions">
-            <button type="button" data-testid="confirm-destructive" on:click={() => { folderRemoveArmed = true; submitFolderForm(); }}>Remove folder</button>
+            <button type="button" data-testid="confirm-destructive" on:click={() => { folderRemoveArmed = true; folderRemoveEverywhere = false; submitFolderForm(); }}>Remove local sync</button>
             <button type="button" data-testid="cancel-destructive" on:click={() => { folderRemoveConfirm = false; }}>Cancel</button>
           </div>
+          <p>Remove from all locations does the same on every identity engine. Files stay unless you check the box. Offline engines apply it when they reconnect.</p>
+          <label class="inline-choice">
+            <input type="checkbox" bind:checked={folderDeleteFiles} data-testid="folder-form-delete-files" />
+            Also delete the files
+          </label>
+          {#if folderDeleteFiles}
+            <label>
+              Type {folderFormID} to delete the files
+              <input bind:value={folderDeleteConfirm} data-testid="folder-form-delete-confirm" autocomplete="off" />
+            </label>
+          {/if}
+          <button type="button" data-testid="folder-form-remove-everywhere" on:click={() => { folderRemoveEverywhere = true; folderRemoveArmed = true; submitFolderForm(); }}>Remove from all locations</button>
         </div>
       {/if}
       <p class="operation-status" data-phase={localControlOperationStates.folder.phase} aria-label="Folder operation status">{folderOperationStatusText}</p>

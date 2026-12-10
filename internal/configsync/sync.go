@@ -107,7 +107,28 @@ type Replica struct {
 	Connections map[string]Connection     `json:"connections,omitempty"`
 	Pending     []Edit                    `json:"pending,omitempty"`
 	Onboarding  []OnboardingCommand       `json:"onboarding,omitempty"`
+	Folders     []FolderCommand           `json:"folders,omitempty"`
 	LocalClock  Clock                     `json:"localClock"`
+}
+
+// FolderCommand tells every identity engine to stop syncing a folder.
+// DeleteFiles is the only way file contents are removed. Peers that are
+// offline keep the command until they exchange config and apply it.
+type FolderCommand struct {
+	ID               string                `json:"id"`
+	FolderID         string                `json:"folderId"`
+	DeleteFiles      bool                  `json:"deleteFiles,omitempty"`
+	Clock            Clock                 `json:"clock"`
+	OriginInstanceID string                `json:"originInstanceId"`
+	Applied          []FolderCommandResult `json:"applied,omitempty"`
+}
+
+// FolderCommandResult is what one engine did with a folder command.
+// SecureDeletion is not-requested, performed, not-effective, not-available, or skipped.
+type FolderCommandResult struct {
+	InstanceID     string `json:"instanceId"`
+	SecureDeletion string `json:"secureDeletion"`
+	Detail         string `json:"detail,omitempty"`
 }
 
 // OnboardingCommand is one side of device onboarding for a single instance.
@@ -526,6 +547,13 @@ func Merge(local, remote Replica) (Replica, MergeStats) {
 		out.witness(command.Clock)
 		out.upsertOnboarding(command)
 	}
+	for _, command := range remote.Folders {
+		if strings.TrimSpace(command.FolderID) == "" {
+			continue
+		}
+		out.witness(command.Clock)
+		out.upsertFolderCommand(command)
+	}
 	sort.Slice(out.Pending, func(i, j int) bool { return out.Pending[i].ID < out.Pending[j].ID })
 	sort.Slice(out.Onboarding, func(i, j int) bool { return Compare(out.Onboarding[i].Clock, out.Onboarding[j].Clock) < 0 })
 	return out, stats
@@ -639,5 +667,84 @@ func cloneReplica(in Replica) Replica {
 	}
 	out.Pending = append([]Edit(nil), in.Pending...)
 	out.Onboarding = append([]OnboardingCommand(nil), in.Onboarding...)
+	out.Folders = append([]FolderCommand(nil), in.Folders...)
 	return out
+}
+
+// QueueFolderRemoval records a command every identity engine applies.
+// The origin must already have checked a typed confirmation when DeleteFiles is set.
+func (r *Replica) QueueFolderRemoval(folderID string, deleteFiles bool, wall int64) (FolderCommand, error) {
+	folderID = strings.TrimSpace(folderID)
+	if folderID == "" {
+		return FolderCommand{}, fmt.Errorf("folder id is required")
+	}
+	command := FolderCommand{
+		ID:               folderID + ":" + r.Tick(wall).NodeID,
+		FolderID:         folderID,
+		DeleteFiles:      deleteFiles,
+		Clock:            r.LocalClock,
+		OriginInstanceID: r.InstanceID,
+	}
+	r.upsertFolderCommand(command)
+	return command, nil
+}
+
+func (r *Replica) upsertFolderCommand(command FolderCommand) {
+	for i := range r.Folders {
+		if r.Folders[i].FolderID != command.FolderID {
+			continue
+		}
+		if Compare(command.Clock, r.Folders[i].Clock) >= 0 {
+			applied := r.Folders[i].Applied
+			r.Folders[i] = command
+			r.Folders[i].Applied = mergeFolderResults(applied, command.Applied)
+		}
+		return
+	}
+	r.Folders = append(r.Folders, command)
+}
+
+func mergeFolderResults(current, extra []FolderCommandResult) []FolderCommandResult {
+	out := append([]FolderCommandResult(nil), current...)
+	for _, result := range extra {
+		replaced := false
+		for i := range out {
+			if out[i].InstanceID == result.InstanceID {
+				out[i] = result
+				replaced = true
+				break
+			}
+		}
+		if !replaced && result.InstanceID != "" {
+			out = append(out, result)
+		}
+	}
+	return out
+}
+
+// RecordFolderResult stores this engine's outcome for a folder command.
+func (r *Replica) RecordFolderResult(folderID string, result FolderCommandResult) {
+	for i := range r.Folders {
+		if r.Folders[i].FolderID != folderID {
+			continue
+		}
+		r.Folders[i].Applied = mergeFolderResults(r.Folders[i].Applied, []FolderCommandResult{result})
+		return
+	}
+}
+
+// FolderCommandPending reports a removal this engine has not applied yet.
+func (r Replica) FolderCommandPending(instanceID, folderID string) bool {
+	for _, command := range r.Folders {
+		if command.FolderID != folderID {
+			continue
+		}
+		for _, result := range command.Applied {
+			if result.InstanceID == instanceID {
+				return false
+			}
+		}
+		return true
+	}
+	return false
 }

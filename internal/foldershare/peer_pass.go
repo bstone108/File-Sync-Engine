@@ -70,6 +70,10 @@ func init() {
 
 func schedulerOn() bool { return scheduleOn.Load() }
 
+// SchedulersRunning reports that the daemon scan and peer loops are active.
+// The main loop must not hash folders again while they are.
+func SchedulersRunning() bool { return schedulerOn() }
+
 // WakePeerPass records that a pass should run on the normal probe interval.
 // It does not interrupt a wait, so journal polls cannot run faster than
 // 5s live or 60s offline.
@@ -272,6 +276,14 @@ func peerLoop(ctx context.Context, configPath string, load func() config.Config)
 		case <-peerWake:
 		default:
 		}
+		if !live {
+			for _, peer := range cfg.Peers {
+				if peerSessionLive(peer) {
+					live = true
+					break
+				}
+			}
+		}
 		if live {
 			interval = passLive
 			next = passStart.Add(interval)
@@ -294,7 +306,15 @@ func peerSessionLive(peer config.PeerConfig) bool {
 			return true
 		}
 	}
-	return link.HasSession(peer.ID) || (peer.DHTPeerID != "" && link.HasSession(peer.DHTPeerID))
+	if link.HasSession(peer.ID) || (peer.DHTPeerID != "" && link.HasSession(peer.DHTPeerID)) {
+		return true
+	}
+	// A one-way session can be up under the libp2p id before the dial cache
+	// has a client. The pull side still polls that connection every 5s.
+	if peer.DHTPeerID != "" && discovery.StreamConnected(peer.DHTPeerID) {
+		return true
+	}
+	return discovery.StreamConnected(peer.ID)
 }
 
 var deferLogAt sync.Map

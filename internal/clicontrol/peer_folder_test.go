@@ -87,7 +87,7 @@ func TestHandleFolderMutationsAndListReturnScriptableOutput(t *testing.T) {
 	if err != nil {
 		t.Fatalf("remove folder: %v", err)
 	}
-	if strings.TrimSpace(out) != "folder removed: unique-docs" {
+	if strings.TrimSpace(out) != "folder removed on this device: unique-docs" {
 		t.Fatalf("unexpected remove output %q", out)
 	}
 }

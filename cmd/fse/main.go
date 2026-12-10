@@ -470,8 +470,8 @@ func run(configPath string) {
 		if cursor < 0 {
 			cursor = 0
 		}
-		if hash == "" {
-			hash = foldershare.JournalHash(configPath, folderID)
+		if hash == "" && files == 0 {
+			hash = foldershare.EmptyContentHash
 		}
 		if err := metadataStore.SavePeerFolderState(peerID, state.FolderSummary{
 			FolderID:  folderID,
@@ -553,7 +553,12 @@ func run(configPath string) {
 			apicontrol.SweepPairingCodes(detectCtx)
 		}
 		now := time.Now()
-		reconcile()
+		// The scan loop hashes folders. Doing it again here kept the CPU busy
+		// and never reached config reload, so a folder added at runtime was
+		// not indexed until restart.
+		if !foldershare.SchedulersRunning() {
+			reconcile()
+		}
 		daemonloop.RunDueWork(&schedule, now, daemonloop.DueWorkOptions{
 			DiscoveryInterval: discoveryPollInterval,
 			MetadataInterval:  metadataReconciliationInterval,

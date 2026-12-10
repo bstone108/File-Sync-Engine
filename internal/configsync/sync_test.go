@@ -344,3 +344,18 @@ func TestOnboardingIsRelayedUntilTheTargetCompletesIt(t *testing.T) {
 		t.Fatalf("accept result kept the code: %+v", done)
 	}
 }
+
+func TestFolderRemovalReachesAnOfflineReplica(t *testing.T) {
+	origin := NewReplica("group", idA)
+	offline := NewReplica("group", idB)
+	if _, err := origin.QueueFolderRemoval("docs", true, 50); err != nil {
+		t.Fatal(err)
+	}
+	carried, _ := Merge(offline, origin)
+	if !carried.FolderCommandPending(idB, "docs") {
+		t.Fatalf("offline engine lost the command: %+v", carried.Folders)
+	}
+	if len(carried.Folders) != 1 || !carried.Folders[0].DeleteFiles {
+		t.Fatalf("command = %+v", carried.Folders)
+	}
+}

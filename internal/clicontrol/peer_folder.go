@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	"filesyncengine/internal/apicontrol"
 	"filesyncengine/internal/cli"
 	"filesyncengine/internal/config"
 	"filesyncengine/internal/configops"
@@ -77,10 +78,19 @@ func HandleFolder(opts cli.Options, configPath string) (string, error) {
 		}
 		return fmt.Sprintf("folder added: %s\n", opts.ID), nil
 	case cli.ActionRemove:
-		if err := configops.RemoveFolder(configPath, opts.ID); err != nil {
+		if opts.Everywhere {
+			if _, err := apicontrol.RemoveEverywhere(configPath, opts.ID, opts.DeleteFiles, opts.Confirm); err != nil {
+				return "", err
+			}
+			if opts.DeleteFiles {
+				return fmt.Sprintf("folder removed everywhere and files deleted: %s\n", opts.ID), nil
+			}
+			return fmt.Sprintf("folder removed from sync everywhere: %s\n", opts.ID), nil
+		}
+		if err := apicontrol.RemoveLocalSync(configPath, opts.ID); err != nil {
 			return "", err
 		}
-		return fmt.Sprintf("folder removed: %s\n", opts.ID), nil
+		return fmt.Sprintf("folder removed on this device: %s\n", opts.ID), nil
 	case cli.ActionUpdate:
 		if err := configops.UpdateFolder(configPath, opts.ID, opts.Path, opts.Mode); err != nil {
 			return "", err
