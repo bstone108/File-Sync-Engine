@@ -479,13 +479,16 @@ jobs:
   publish-container:
     name: Build, publish, and verify GHCR image
     runs-on: ubuntu-latest
+    # The image is built from the Linux daemon artifacts and the web GUI
+    # package. The macOS desktop installer does not go into it. Waiting on
+    # that job blocked the image when GitHub cancelled the arm64 runner
+    # before a machine was assigned.
     needs:
       - version-preflight
       - linux-release-artifacts
       - web-gui-package
       - linux-desktop-artifacts
       - windows-desktop-artifacts
-      - macos-desktop-artifacts
     outputs:
       image: ${{ steps.image-ref.outputs.repository }}
       digest: ${{ steps.build.outputs.digest }}
