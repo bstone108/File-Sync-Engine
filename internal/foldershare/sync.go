@@ -205,6 +205,7 @@ func reconcileFolder(cfg config.Config, configPath string, folder config.FolderC
 			if err := absorbLocal(folder.Path, origin, byPath); err != nil {
 				return err
 			}
+			noteLocalScan(configPath, folder.ID)
 		} else if err := absorbPaths(folder.Path, origin, byPath, takeChangedPaths(folder.ID)); err != nil {
 			return err
 		}
@@ -320,6 +321,76 @@ const (
 // not advanced, and the next pass (or the next peer) fetches only those blocks.
 var fileRetryBackoff = []time.Duration{time.Second, 2 * time.Second, 4 * time.Second}
 
+var (
+	fileRetryAt sync.Map
+	fileRetryN  sync.Map
+	fileFailLog sync.Map
+)
+
+func fileKey(folderID, path string) string {
+	return folderID + "\x00" + path
+}
+
+func fileReady(folderID, path string) bool {
+	if !peerSyncAsync {
+		return true
+	}
+	if value, ok := fileRetryAt.Load(fileKey(folderID, path)); ok {
+		return !time.Now().Before(value.(time.Time))
+	}
+	return true
+}
+
+func noteFileFailure(folderID, path string) {
+	if !peerSyncAsync {
+		return
+	}
+	key := fileKey(folderID, path)
+	n := 1
+	if value, ok := fileRetryN.Load(key); ok {
+		n = value.(int) + 1
+	}
+	fileRetryN.Store(key, n)
+	delay := 5 * time.Second
+	switch {
+	case n == 2:
+		delay = 15 * time.Second
+	case n >= 3:
+		delay = 30 * time.Second
+	}
+	fileRetryAt.Store(key, time.Now().Add(delay))
+}
+
+func clearFileFailure(folderID, path string) {
+	key := fileKey(folderID, path)
+	fileRetryAt.Delete(key)
+	fileRetryN.Delete(key)
+}
+
+func fileFailureVisible(folderID, path string) bool {
+	key := fileKey(folderID, path)
+	now := time.Now()
+	if previous, ok := fileFailLog.Load(key); ok && now.Sub(previous.(time.Time)) < 30*time.Second {
+		return false
+	}
+	fileFailLog.Store(key, now)
+	return true
+}
+
+func releaseStalePartials(folder config.FolderConfig, remote []Entry) {
+	for _, entry := range remote {
+		if !entry.Deleted || !safeRel(entry.Path) {
+			continue
+		}
+		target, ok := safeJoin(folder.Path, entry.Path)
+		if !ok {
+			continue
+		}
+		abandonDownload(target)
+		discardPartial(target)
+	}
+}
+
 type transferJob struct {
 	entry  Entry
 	target string
@@ -390,6 +461,7 @@ func applyRemote(ctx context.Context, peer config.PeerConfig, folder config.Fold
 			continue
 		}
 		if entry.Deleted {
+			abandonDownload(target)
 			discardPartial(target)
 			err := os.Remove(target)
 			if err != nil && !os.IsNotExist(err) {
@@ -410,6 +482,10 @@ func applyRemote(ctx context.Context, peer config.PeerConfig, folder config.Fold
 			}
 			continue
 		}
+		if !fileReady(folder.ID, entry.Path) {
+			continue
+		}
+		clearAbandoned(target)
 		jobs = append(jobs, transferJob{entry: entry, target: target})
 	}
 	var remaining int64
@@ -472,12 +548,15 @@ func applyRemote(ctx context.Context, peer config.PeerConfig, folder config.Fold
 			}
 			if err != nil {
 				applyErr = errors.Join(applyErr, err)
-				structuredlog.Event("error", "folder.sync.file_failed", "remote file was not applied", map[string]any{
-					"folder": folder.ID,
-					"peer":   peer.ID,
-					"path":   job.entry.Path,
-					"error":  err.Error(),
-				})
+				noteFileFailure(folder.ID, job.entry.Path)
+				if fileFailureVisible(folder.ID, job.entry.Path) {
+					structuredlog.Event("error", "folder.sync.file_failed", "remote file was not applied", map[string]any{
+						"folder": folder.ID,
+						"peer":   peer.ID,
+						"path":   job.entry.Path,
+						"error":  err.Error(),
+					})
+				}
 				leftover := job.entry.Size - got
 				if leftover < 0 {
 					leftover = 0
@@ -495,6 +574,7 @@ func applyRemote(ctx context.Context, peer config.PeerConfig, folder config.Fold
 			passFetched += fetched
 			passReused += reused
 			passWrites++
+			clearFileFailure(folder.ID, job.entry.Path)
 			byPath[job.entry.Path] = job.entry
 		}(job)
 	}

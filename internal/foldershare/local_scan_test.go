@@ -189,6 +189,79 @@ func TestEveryFolderIsVisitedWhenTheFirstUsesItsBudget(t *testing.T) {
 	}
 }
 
+func TestJournalReadsKeepTheLiveFloor(t *testing.T) {
+	journalReadAt = sync.Map{}
+	if !journalDue("live", "neko") {
+		t.Fatal("the first journal read was held")
+	}
+	if journalDue("live", "neko") {
+		t.Fatal("the same folder was read again inside the live interval")
+	}
+	if !journalDue("other", "neko") {
+		t.Fatal("a different folder was held by the first folder's interval")
+	}
+}
+
+func TestNewFolderIsScannedBeforeAnIndexedTree(t *testing.T) {
+	journalMu.Lock()
+	previous := forceScan
+	forceScan = map[string]struct{}{"live": {}}
+	journalMu.Unlock()
+	t.Cleanup(func() {
+		journalMu.Lock()
+		forceScan = previous
+		journalMu.Unlock()
+	})
+	ordered := scanOrder([]config.FolderConfig{{ID: "fse-test", Path: "/data/fse-test", Enabled: true}, {ID: "live", Path: "/data/live", Enabled: true}})
+	if ordered[0].ID != "live" {
+		t.Fatalf("scan order = %s, want the new folder first", ordered[0].ID)
+	}
+	forced := forcedFolders(ordered)
+	if len(forced) != 1 || forced[0].ID != "live" {
+		t.Fatalf("forced = %+v", forced)
+	}
+}
+
+func TestDeletedPathDropsAStalledPartial(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "mid.bin")
+	if err := os.WriteFile(target+".fse-sync-tmp", []byte("partial"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(target+".fse-sync-state", []byte("{}"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	clearAbandoned(target)
+	releaseStalePartials(config.FolderConfig{ID: "live", Path: dir}, []Entry{{Path: "mid.bin", Deleted: true, Revision: 2}})
+	if _, err := os.Stat(target + ".fse-sync-tmp"); !os.IsNotExist(err) {
+		t.Fatal("stalled partial was left behind")
+	}
+	if _, err := os.Stat(target + ".fse-sync-state"); !os.IsNotExist(err) {
+		t.Fatal("stalled block state was left behind")
+	}
+	if !downloadAbandoned(target) {
+		t.Fatal("the in-flight download was not abandoned")
+	}
+}
+
+func TestFileFailureBackoffLetsTheJournalContinue(t *testing.T) {
+	previous := peerSyncAsync
+	peerSyncAsync = true
+	t.Cleanup(func() { peerSyncAsync = previous })
+	clearFileFailure("live", "mid.bin")
+	if !fileReady("live", "mid.bin") {
+		t.Fatal("a new file was backed off")
+	}
+	noteFileFailure("live", "mid.bin")
+	if fileReady("live", "mid.bin") {
+		t.Fatal("a failed file was retried immediately")
+	}
+	if !fileReady("live", "small.bin") {
+		t.Fatal("a failed file held the rest of the folder")
+	}
+	clearFileFailure("live", "mid.bin")
+}
+
 func TestDeferredLogDoesNotRepeatForTheSameFolder(t *testing.T) {
 	var buf bytes.Buffer
 	previous := log.Writer()

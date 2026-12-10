@@ -777,22 +777,17 @@ func hostOnInterface(ip net.IP) bool {
 	if ip == nil {
 		return false
 	}
-	ifaces, err := net.Interfaces()
-	if err != nil {
-		return false
+	for _, addr := range listHostAddrs() {
+		if addr.IP == nil || routing.ContainerInterface(addr.Name) {
+			continue
+		}
+		if addr.IP.Equal(ip) {
+			return true
+		}
 	}
-	for _, iface := range ifaces {
-		if iface.Flags&net.FlagUp == 0 || routing.ContainerInterface(iface.Name) {
-			continue
-		}
-		addrs, err := iface.Addrs()
-		if err != nil {
-			continue
-		}
-		for _, addr := range addrs {
-			if other := addrIP(addr); other != nil && other.Equal(ip) {
-				return true
-			}
+	for _, raw := range fibLocalIPs() {
+		if other := net.ParseIP(raw); other != nil && other.Equal(ip) {
+			return true
 		}
 	}
 	return false

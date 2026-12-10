@@ -16,6 +16,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"filesyncengine/internal/config"
@@ -212,6 +213,24 @@ func discardPartial(target string) {
 	_ = os.Remove(target + ".fse-sync-state")
 }
 
+var abandonedDownloads sync.Map
+
+func abandonDownload(target string) {
+	if target == "" {
+		return
+	}
+	abandonedDownloads.Store(target, true)
+}
+
+func clearAbandoned(target string) {
+	abandonedDownloads.Delete(target)
+}
+
+func downloadAbandoned(target string) bool {
+	_, ok := abandonedDownloads.Load(target)
+	return ok
+}
+
 func downloadFile(ctx context.Context, peer config.PeerConfig, folder config.FolderConfig, entry Entry, target string, locals map[string]storedBlock, progress func(network, completed int64)) (int, int, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -261,6 +280,10 @@ func downloadFileOnce(ctx context.Context, peer config.PeerConfig, folderID stri
 	}
 	tmp := target + ".fse-sync-tmp"
 	statePath := target + ".fse-sync-state"
+	if downloadAbandoned(target) {
+		discardPartial(target)
+		return fail(errRemoteGone)
+	}
 	if entry.Size == 0 {
 		if err := os.WriteFile(tmp, nil, 0o644); err != nil {
 			return fail(err)
@@ -308,6 +331,10 @@ func downloadFileOnce(ctx context.Context, peer config.PeerConfig, folderID stri
 		}
 		if ctx.Err() != nil {
 			return fail(ctx.Err())
+		}
+		if downloadAbandoned(target) {
+			discardPartial(target)
+			return fail(errRemoteGone)
 		}
 		data, network, fetchErr := fetchBlock(ctx, peer, folderID, entry.Path, block, oldPath, locals)
 		if fetchErr != nil {
@@ -518,9 +545,15 @@ func peerBytes(ctx context.Context, peer config.PeerConfig, endpoint string, lim
 		return nil, fmt.Errorf("negative read limit")
 	}
 	var body []byte
-	// The folder budget stops new files from starting. A block already in
-	// flight finishes, so a multi-block resume is not aborted mid-read.
-	dialCtx := context.Background()
+	// Bound a stuck dial, and honor cancel when the file was deleted or the
+	// apply deadline passed. The journal poll does not use this context, so
+	// one slow block cannot stop the next journal read.
+	dialCtx := ctx
+	var cancel context.CancelFunc
+	if _, ok := ctx.Deadline(); !ok {
+		dialCtx, cancel = context.WithTimeout(ctx, 45*time.Second)
+		defer cancel()
+	}
 	_, err := link.Dial(dialCtx, peer, func(ctx context.Context, base string, client *http.Client) error {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+endpoint, nil)
 		if err != nil {

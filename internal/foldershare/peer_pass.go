@@ -41,11 +41,12 @@ func startPeerSync(cfg config.Config, configPath string, folder config.FolderCon
 }
 
 var (
-	scheduleOnce     sync.Once
-	scheduleOn       atomic.Bool
-	passDeadline     = 22 * time.Second
-	folderPassBudget = 2 * time.Second
-	folderTurn       atomic.Uint64
+	scheduleOnce      sync.Once
+	scheduleOn        atomic.Bool
+	passDeadline      = 22 * time.Second
+	folderPassBudget  = 2 * time.Second
+	journalReadBudget = 8 * time.Second
+	folderTurn        atomic.Uint64
 	// passOffline and passLive are the production defaults. Tests shorten them.
 	passOffline = discovery.OfflineProbeInterval
 	passLive    = discovery.LiveProbeInterval
@@ -77,7 +78,8 @@ func WakePeerPass() {
 }
 
 // WakePeerPassNow runs the next peer pass without waiting out the probe
-// interval. A disconnect and the first dial address use it.
+// interval. A disconnect and the first dial address use it. Journal reads
+// still keep the 5s floor inside the pass.
 func WakePeerPassNow() {
 	peerDue.Store(true)
 	select {
@@ -187,7 +189,14 @@ func scanLoop(ctx context.Context, configPath string, load func() config.Config)
 		case <-ticker.C:
 		}
 		cfg := load()
-		for _, folder := range cfg.Folders {
+		// A folder added at runtime is hashed before an already indexed tree.
+		// One large folder must not sit in front of a new one for the whole pass.
+		folders := scanOrder(cfg.Folders)
+		forced := forcedFolders(folders)
+		if len(forced) == 0 {
+			forced = folders
+		}
+		for _, folder := range forced {
 			if !folder.Enabled || folder.Path == "" {
 				continue
 			}
@@ -229,53 +238,30 @@ func peerLoop(ctx context.Context, configPath string, load func() config.Config)
 			turn := int(folderTurn.Add(1)-1) % n
 			folders = append(append([]config.FolderConfig{}, folders[turn:]...), folders[:turn]...)
 		}
-		// One folder may use the whole pass. Several folders take turns so a
-		// large folder cannot spend the pass before the others read a journal.
-		slice := passDeadline
-		if len(folders) > 1 && slice > folderPassBudget {
-			slice = folderPassBudget
-		}
-		deadline := passStart.Add(passDeadline)
+		// Journal reads are short and happen for every folder before anyone
+		// waits on a download. A file transfer runs beside the next poll.
 		live := false
 		connected := map[string]bool{}
 		seen := map[string]struct{}{}
-		firstRound := true
-		for len(folders) > 0 && ctx.Err() == nil {
-			if !firstRound && !time.Now().Before(deadline) {
+		for _, folder := range folders {
+			if ctx.Err() != nil {
 				break
 			}
-			for _, folder := range folders {
-				if ctx.Err() != nil {
-					break
-				}
-				budget := slice
-				if !firstRound {
-					if !time.Now().Before(deadline) {
-						break
-					}
-					if remain := time.Until(deadline); remain < budget {
-						budget = remain
-					}
-				}
-				if budget <= 0 {
-					break
-				}
-				passCtx, cancel := context.WithTimeout(ctx, budget)
-				folderLive, touched := passFn(passCtx, cfg, configPath, folder)
-				cancel()
-				if folderLive {
-					live = true
-				}
-				for id, ok := range touched {
-					seen[id] = struct{}{}
-					if ok {
-						connected[id] = true
-					}
-				}
+			budget := journalReadBudget
+			if passDeadline < budget {
+				budget = passDeadline
 			}
-			firstRound = false
-			if len(folders) <= 1 {
-				break
+			passCtx, cancel := context.WithTimeout(ctx, budget)
+			folderLive, touched := passFn(passCtx, cfg, configPath, folder)
+			cancel()
+			if folderLive {
+				live = true
+			}
+			for id, ok := range touched {
+				seen[id] = struct{}{}
+				if ok {
+					connected[id] = true
+				}
 			}
 		}
 		for id := range seen {
@@ -316,15 +302,48 @@ var deferLogAt sync.Map
 func logDeferred(folderID, peerID string) {
 	key := folderID + "\x00" + peerID
 	now := time.Now()
-	if previous, ok := deferLogAt.Load(key); ok {
-		if now.Sub(previous.(time.Time)) < 30*time.Second {
-			return
-		}
+	// One line per folder and one line for the process. A startup storm
+	// used to emit this once per folder per pass.
+	if recentDeferred(key, now) || recentDeferred("*", now) {
+		return
 	}
 	deferLogAt.Store(key, now)
+	deferLogAt.Store("*", now)
 	structuredlog.Event("info", "folder.sync.deferred", "peer dial is waiting for the next interval", map[string]any{
 		"folder": folderID, "peer": peerID,
 	})
+}
+
+func recentDeferred(key string, now time.Time) bool {
+	previous, ok := deferLogAt.Load(key)
+	return ok && now.Sub(previous.(time.Time)) < 30*time.Second
+}
+
+func forcedFolders(folders []config.FolderConfig) []config.FolderConfig {
+	journalMu.Lock()
+	defer journalMu.Unlock()
+	out := make([]config.FolderConfig, 0, len(folders))
+	for _, folder := range folders {
+		if _, ok := forceScan[folder.ID]; ok {
+			out = append(out, folder)
+		}
+	}
+	return out
+}
+
+func scanOrder(folders []config.FolderConfig) []config.FolderConfig {
+	journalMu.Lock()
+	defer journalMu.Unlock()
+	forced := make([]config.FolderConfig, 0, len(folders))
+	rest := make([]config.FolderConfig, 0, len(folders))
+	for _, folder := range folders {
+		if _, ok := forceScan[folder.ID]; ok {
+			forced = append(forced, folder)
+			continue
+		}
+		rest = append(rest, folder)
+	}
+	return append(forced, rest...)
 }
 
 func schedulableFolders(folders []config.FolderConfig) []config.FolderConfig {
@@ -348,6 +367,15 @@ func runPeerSync(ctx context.Context, cfg config.Config, configPath string, fold
 	for _, peer := range peersFor(cfg, configPath, folder) {
 		if ctx.Err() != nil {
 			return live, touched
+		}
+		// The peer loop can be woken by new addresses. The journal itself
+		// still waits out the live cadence, including while a download runs.
+		if peerSyncAsync && !journalDue(folder.ID, peer.ID) {
+			if peerSessionLive(peer) {
+				live = true
+				touched[peer.ID] = true
+			}
+			continue
 		}
 		remote, remoteCursor, remoteStateHash, err := fetchRemoteJournal(ctx, configPath, peer, folder.ID)
 		if err != nil {
@@ -389,6 +417,24 @@ func runPeerSync(ctx context.Context, cfg config.Config, configPath string, fold
 			continue
 		}
 		byPath := indexEntries(entries)
+		releaseStalePartials(folder, remote)
+		if peerSyncAsync {
+			if !beginFolderApply(folder.ID) {
+				touched[peer.ID] = true
+				if peerSessionLive(peer) {
+					live = true
+				}
+				continue
+			}
+			peerCopy := peer
+			remoteCopy := append([]Entry(nil), remote...)
+			go finishFolderApply(peerCopy, folder, configPath, remoteCopy, remoteCursor, remoteStateHash)
+			touched[peer.ID] = true
+			if peerSessionLive(peer) {
+				live = true
+			}
+			continue
+		}
 		if err := applyRemote(ctx, peer, folder, byPath, remote); err != nil {
 			structuredlog.Event("error", "folder.sync.apply_failed", "some remote files were not applied", map[string]any{
 				"folder": folder.ID,
@@ -425,6 +471,78 @@ func runPeerSync(ctx context.Context, cfg config.Config, configPath string, fold
 		}
 	}
 	return live, touched
+}
+
+const applyTimeout = 2 * time.Minute
+
+var (
+	journalReadAt sync.Map
+	folderApply   sync.Map
+)
+
+func journalDue(folderID, peerID string) bool {
+	key := folderID + "\x00" + peerID
+	now := time.Now()
+	if previous, ok := journalReadAt.Load(key); ok && now.Sub(previous.(time.Time)) < passLive {
+		return false
+	}
+	journalReadAt.Store(key, now)
+	return true
+}
+
+func beginFolderApply(folderID string) bool {
+	_, loaded := folderApply.LoadOrStore(folderID, true)
+	return !loaded
+}
+
+func endFolderApply(folderID string) {
+	folderApply.Delete(folderID)
+}
+
+func finishFolderApply(peer config.PeerConfig, folder config.FolderConfig, configPath string, remote []Entry, remoteCursor int64, remoteStateHash string) {
+	defer endFolderApply(folder.ID)
+	ctx, cancel := context.WithTimeout(context.Background(), applyTimeout)
+	defer cancel()
+	_ = remoteStateHash
+	mu := journalLock(configPath, folder.ID)
+	mu.Lock()
+	entries, err := LoadJournal(configPath, folder.ID)
+	mu.Unlock()
+	if err != nil {
+		return
+	}
+	byPath := indexEntries(entries)
+	if err := applyRemote(ctx, peer, folder, byPath, remote); err != nil {
+		structuredlog.Event("error", "folder.sync.apply_failed", "some remote files were not applied", map[string]any{
+			"folder": folder.ID,
+			"peer":   peer.ID,
+			"error":  err.Error(),
+		})
+		return
+	}
+	applied := map[string]Entry{}
+	for _, entry := range remote {
+		if current, ok := byPath[entry.Path]; ok {
+			applied[entry.Path] = current
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if err := mergeApplied(configPath, folder.ID, applied); err != nil {
+		structuredlog.Event("error", "folder.sync.failed", "folder sync failed", map[string]any{
+			"folder": folder.ID,
+			"error":  err.Error(),
+		})
+	}
+	if remoteCursor > 0 && entriesOnDisk(folder.Path, remote) && !(len(remote) == 0 && peerCursor(configPath, folder.ID, peer.ID) == 0) {
+		rememberPeerCursor(configPath, folder.ID, peer.ID, remoteCursor)
+		return
+	}
+	if remoteCursor > 0 && len(remote) > 0 {
+		structuredlog.Event("warn", "folder.sync.incomplete", "remote journal was not stored because a file is missing on disk", map[string]any{
+			"folder": folder.ID, "peer": peer.ID, "cursor": remoteCursor,
+		})
+	}
 }
 
 var journalLocks sync.Map

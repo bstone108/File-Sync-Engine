@@ -26,6 +26,7 @@ type dialCacheEntry struct {
 	stream    bool
 	remote    string
 	initiator string
+	libp2pID  string
 }
 
 var (
@@ -144,11 +145,15 @@ func cachedDial(peerID string) (string, *http.Client, bool) {
 		return "", nil, false
 	}
 	if entry.stream {
-		if !discovery.StreamConnected(peerID) {
+		// The cache key is often the config name. The QUIC connection is the
+		// libp2p id. Either one being up is enough to reuse the session.
+		up := discovery.StreamConnected(peerID)
+		if !up && entry.libp2pID != "" {
+			up = discovery.StreamConnected(entry.libp2pID)
+		}
+		if !up {
 			return "", nil, false
 		}
-		// The QUIC connection is the session. A quiet minute must not force a
-		// new dial before the journal can be read again.
 		nat.DefaultPaths.Touch(peerID)
 		return entry.base, entry.client, true
 	}
@@ -176,6 +181,19 @@ func rememberDial(peerID, base string, client *http.Client) {
 	if entry.stream {
 		nat.SetInitiator(peerID, "local")
 	}
+}
+
+func noteStreamID(peerID, libp2pID string) {
+	peerID = strings.TrimSpace(peerID)
+	libp2pID = strings.TrimSpace(libp2pID)
+	if peerID == "" || libp2pID == "" {
+		return
+	}
+	dialCacheMu.Lock()
+	entry := dialCache[peerID]
+	entry.libp2pID = libp2pID
+	dialCache[peerID] = entry
+	dialCacheMu.Unlock()
 }
 
 func forgetDial(peerID string) {
@@ -216,12 +234,10 @@ func dialLibp2p(ctx context.Context, peer config.PeerConfig, do func(context.Con
 	live := HasSession(peer.ID) || HasSession(id)
 	mode := nat.DialMode(localClass, remoteClass, live)
 	if !nat.ShouldDialNow(localClass, remoteClass, live) {
-		if live {
-			if used, err := useOpenSession(ctx, peer, id, do); err == nil {
-				return used, nil
-			} else if err != nil && !errors.Is(err, errDialDeferred) {
-				return "", err
-			}
+		if used, err := useOpenSession(ctx, peer, id, do); err == nil {
+			return used, nil
+		} else if err != nil && !errors.Is(err, errDialDeferred) {
+			return "", err
 		}
 		logAccept(peer.ID, mode, localClass, remoteClass)
 		return "", errDialDeferred
@@ -274,11 +290,11 @@ func dialLibp2p(ctx context.Context, peer config.PeerConfig, do func(context.Con
 	}
 	if !allowPeerDial(peer.ID, nat.DefaultPaths) {
 		// A new dial waits out the probe interval. An open session does not:
-		// every shared folder and config-sync still run on the live cadence.
-		if live {
-			if used, err := useOpenSession(ctx, peer, id, do); err == nil {
-				return used, nil
-			}
+		// config-sync and block reads keep using the connection that is up.
+		if used, err := useOpenSession(ctx, peer, id, do); err == nil {
+			return used, nil
+		} else if err != nil && !errors.Is(err, errDialDeferred) {
+			return "", err
 		}
 		return "", errDialDeferred
 	}
@@ -375,18 +391,57 @@ func dialLibp2p(ctx context.Context, peer config.PeerConfig, do func(context.Con
 }
 
 func useOpenSession(ctx context.Context, peer config.PeerConfig, id string, do func(context.Context, string, *http.Client) error) (string, error) {
-	if id == "" {
+	candidates := []string{}
+	if id != "" {
+		candidates = append(candidates, id)
+	}
+	if peer.ID != "" && peer.ID != id {
+		candidates = append(candidates, peer.ID)
+	}
+	var opened discovery.StreamSession
+	var openedID string
+	var openErr error
+	for _, candidate := range candidates {
+		session, err := discovery.OpenSession(candidate)
+		if err != nil {
+			openErr = err
+			continue
+		}
+		opened = session
+		openedID = candidate
+		break
+	}
+	if opened.Client == nil {
+		if base, client, ok := cachedDial(peer.ID); ok {
+			if err := do(ctx, base, client); err != nil {
+				return "", err
+			}
+			return base, nil
+		}
+		if id != "" {
+			if base, client, ok := cachedDial(id); ok {
+				if err := do(ctx, base, client); err != nil {
+					return "", err
+				}
+				rememberDial(peer.ID, base, client)
+				noteStreamID(peer.ID, id)
+				return base, nil
+			}
+		}
+		if openErr != nil || len(candidates) == 0 {
+			return "", errDialDeferred
+		}
 		return "", errDialDeferred
 	}
-	session, err := discovery.OpenSession(id)
-	if err != nil {
-		return "", errDialDeferred
-	}
-	if err := do(ctx, discovery.StreamBaseURL, session.Client); err != nil {
+	if err := do(ctx, discovery.StreamBaseURL, opened.Client); err != nil {
 		return "", err
 	}
-	rememberDial(peer.ID, discovery.StreamBaseURL, session.Client)
-	if remote := session.CurrentRemote(); remote != "" {
+	rememberDial(peer.ID, discovery.StreamBaseURL, opened.Client)
+	if openedID != "" && openedID != peer.ID {
+		rememberDial(openedID, discovery.StreamBaseURL, opened.Client)
+	}
+	noteStreamID(peer.ID, openedID)
+	if remote := opened.CurrentRemote(); remote != "" {
 		NoteLiveSession(peer.ID, remote, false)
 		if peer.DHTPeerID != "" {
 			NoteLiveSession(peer.DHTPeerID, remote, false)
@@ -414,6 +469,10 @@ func dialStreamAddrs(parent, dialCtx context.Context, peer config.PeerConfig, id
 			discovery.MarkAddressAuthenticated(remote)
 		}
 		rememberDial(peer.ID, discovery.StreamBaseURL, session.Client)
+		if id != "" && id != peer.ID {
+			rememberDial(id, discovery.StreamBaseURL, session.Client)
+		}
+		noteStreamID(peer.ID, id)
 		if remote := session.CurrentRemote(); remote != "" {
 			NoteLiveSession(peer.ID, remote, true)
 			if peer.DHTPeerID != "" {
@@ -534,8 +593,10 @@ func allowPeerDial(peerID string, paths *nat.Registry) bool {
 	peerDialMu.Lock()
 	defer peerDialMu.Unlock()
 	now := time.Now()
+	// The burst is the rest of this pass, not a window that slides forward on
+	// every request. A stuck transfer must not keep discovery and config-sync
+	// dials open.
 	if burst := peerDialBurst[peerID]; !burst.IsZero() && now.Before(burst) {
-		peerDialBurst[peerID] = now.Add(dialBurst)
 		return true
 	}
 	if next := peerDialNext[peerID]; !next.IsZero() && now.Before(next) {
