@@ -2051,7 +2051,7 @@
           <button type="submit" data-testid="folder-edit-save" disabled={loading || !hasDaemonCredential}>Save folder</button>
           <button type="button" data-testid="folder-pause" on:click={() => pauseOrResumeFolder('pause')} disabled={loading || !hasDaemonCredential}>Pause folder</button>
           <button type="button" data-testid="folder-resume" on:click={() => pauseOrResumeFolder('resume')} disabled={loading || !hasDaemonCredential}>Resume folder</button>
-          <button type="button" data-testid="folder-editor-remove" on:click={removeFolderFromEditor} disabled={loading || !hasDaemonCredential}>Remove folder</button>
+          <button type="button" data-testid="folder-editor-remove" on:click={() => removeFolderFromEditor('local')} disabled={loading || !hasDaemonCredential}>Remove folder</button>
           <button type="button" on:click={() => { folderEditor = null; }}>Close</button>
         </div>
         {#if folderEditorRemoveConfirm && folderEditor}
