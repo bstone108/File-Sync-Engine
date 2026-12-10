@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"filesyncengine/internal/config"
 	"filesyncengine/internal/routing"
@@ -116,7 +117,26 @@ func hostOf(raw string) string {
 	return host
 }
 
+var pinWarn struct {
+	mu  sync.Mutex
+	key string
+}
+
+func resetPinWarning() {
+	pinWarn.mu.Lock()
+	pinWarn.key = ""
+	pinWarn.mu.Unlock()
+}
+
 func structuredlogWarnPinned(saved, detected string) {
+	key := saved + "\x00" + detected
+	pinWarn.mu.Lock()
+	if pinWarn.key == key {
+		pinWarn.mu.Unlock()
+		return
+	}
+	pinWarn.key = key
+	pinWarn.mu.Unlock()
 	structuredlog.Event("warn", "advertise.pin.stale", "pinned LAN advertise address does not match the detected address", map[string]any{
 		"pinned": saved, "detected": detected,
 	})
@@ -410,21 +430,25 @@ func hostname(raw string) string {
 	return strings.Trim(raw, "[]")
 }
 
-func observedIPs() []string {
-	ips := []string{}
-	conn, err := net.Dial("udp", "192.0.2.1:80")
-	if err == nil {
-		if udp, ok := conn.LocalAddr().(*net.UDPAddr); ok && udp.IP != nil {
-			ips = append(ips, udp.IP.String())
-		}
-		conn.Close()
-	}
+type hostAddr struct {
+	Name string
+	IP   net.IP
+}
+
+var (
+	listHostAddrs   = defaultListHostAddrs
+	readFIB         = func() ([]byte, error) { return os.ReadFile("/proc/net/fib_trie") }
+	dialLocalSource = defaultDialLocalSource
+)
+
+func defaultListHostAddrs() []hostAddr {
 	ifaces, err := net.Interfaces()
 	if err != nil {
-		return ips
+		return nil
 	}
+	var out []hostAddr
 	for _, iface := range ifaces {
-		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 || routing.ContainerInterface(iface.Name) {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
 			continue
 		}
 		addrs, err := iface.Addrs()
@@ -432,13 +456,81 @@ func observedIPs() []string {
 			continue
 		}
 		for _, addr := range addrs {
-			ip := addrIP(addr)
-			if ip != nil {
-				ips = append(ips, ip.String())
+			if ip := addrIP(addr); ip != nil {
+				out = append(out, hostAddr{Name: iface.Name, IP: ip})
 			}
 		}
 	}
+	return out
+}
+
+func defaultDialLocalSource(gw net.IP) net.IP {
+	targets := []net.IP{}
+	if gw != nil {
+		targets = append(targets, gw)
+	}
+	targets = append(targets, net.ParseIP("192.0.2.1"))
+	for _, target := range targets {
+		if target == nil {
+			continue
+		}
+		conn, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: target, Port: 80})
+		if err != nil {
+			continue
+		}
+		ua, ok := conn.LocalAddr().(*net.UDPAddr)
+		conn.Close()
+		if ok && ua != nil && ua.IP != nil {
+			return ua.IP
+		}
+	}
+	return nil
+}
+
+func observedIPs() []string {
+	ips := []string{}
+	if ip := dialLocalSource(defaultGateway()); ip != nil {
+		ips = append(ips, ip.String())
+	}
+	for _, addr := range listHostAddrs() {
+		if addr.IP == nil || routing.ContainerInterface(addr.Name) {
+			continue
+		}
+		ips = append(ips, addr.IP.String())
+	}
+	ips = append(ips, fibLocalIPs()...)
 	return ips
+}
+
+func fibLocalIPs() []string {
+	data, err := readFIB()
+	if err != nil || len(data) == 0 {
+		return nil
+	}
+	lines := strings.Split(string(data), "\n")
+	var out []string
+	for i, line := range lines {
+		fields := strings.Fields(line)
+		if len(fields) != 2 || fields[0] != "|--" {
+			continue
+		}
+		ip := net.ParseIP(fields[1])
+		if ip == nil {
+			continue
+		}
+		local := false
+		for _, next := range lines[i+1:] {
+			if strings.TrimSpace(next) == "" {
+				continue
+			}
+			local = strings.Contains(next, "host LOCAL")
+			break
+		}
+		if local && usableIP(ip) && !routing.IsContainerBridgeIP(ip) {
+			out = append(out, ip.String())
+		}
+	}
+	return out
 }
 
 func addrIP(addr net.Addr) net.IP {

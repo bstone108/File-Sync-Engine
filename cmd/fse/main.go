@@ -107,6 +107,30 @@ const metadataReconciliationInterval = 45 * time.Second
 
 // CLI command failures intentionally use concise human-readable stderr lines.
 // Long-running daemon operational logs use structured JSON records instead.
+var (
+	exchangeFailMu sync.Mutex
+	exchangeFailAt = map[string]time.Time{}
+)
+
+func logExchangeFailure(peerID string, err error) {
+	if err == nil {
+		return
+	}
+	exchangeFailMu.Lock()
+	if last, ok := exchangeFailAt[peerID]; ok && time.Since(last) < 30*time.Second {
+		exchangeFailMu.Unlock()
+		return
+	}
+	if last, ok := exchangeFailAt["*"]; ok && time.Since(last) < 30*time.Second {
+		exchangeFailMu.Unlock()
+		return
+	}
+	exchangeFailAt[peerID] = time.Now()
+	exchangeFailAt["*"] = time.Now()
+	exchangeFailMu.Unlock()
+	structuredlog.Event("warn", "configsync.exchange.failed", "identity config sync was not exchanged with this peer", map[string]any{"peer": peerID, "error": err.Error()})
+}
+
 func cliErrorLine(context string, err error) string {
 	return clioutput.ErrorLine(context, err)
 }
@@ -330,14 +354,14 @@ func run(configPath string) {
 				structuredlog.Event("warn", "link.refresh.failed", "peer address refresh failed after failover", map[string]any{"peer": peer.ID, "error": err.Error()})
 			}
 		} else if err := apicontrol.ExchangeConfigSync(refreshCtx, configPath, peer); err != nil {
-			structuredlog.Event("warn", "configsync.exchange.failed", "identity config sync was not exchanged with this peer", map[string]any{"peer": peer.ID, "error": err.Error()})
+			logExchangeFailure(peer.ID, err)
 		}
 	})
 	foldershare.SetIdentityExchange(func(peer config.PeerConfig) {
 		exchangeCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 		if err := apicontrol.ExchangeConfigSync(exchangeCtx, configPath, peer); err != nil {
-			structuredlog.Event("info", "configsync.exchange.failed", "identity folder list was not exchanged", map[string]any{"peer": peer.ID, "error": err.Error()})
+			logExchangeFailure(peer.ID, err)
 		}
 	})
 	daemonapihandlers.RegisterStatic(apiServer, daemonapihandlers.BuildStaticHandlers(daemonapihandlers.StaticRuntimeDeps{

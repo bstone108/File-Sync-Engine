@@ -2,6 +2,7 @@ package link
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"strings"
 	"testing"
@@ -105,6 +106,41 @@ func TestReleaseAllPeersUndoesADeferral(t *testing.T) {
 	ReleaseAllPeers()
 	if !allowPeerDial("kiki", nat.DefaultPaths) {
 		t.Fatal("a new local file did not open the gate")
+	}
+}
+
+func TestClosedGateUsesTheCachedSession(t *testing.T) {
+	forceDialGate = true
+	resetPeerDialSchedule()
+	resetDialCache()
+	t.Cleanup(func() {
+		forceDialGate = false
+		resetPeerDialSchedule()
+		resetDialCache()
+	})
+	if !allowPeerDial("neko", nat.DefaultPaths) {
+		t.Fatal("first dial was deferred")
+	}
+	FinishPeerPass("neko", true)
+	client := &http.Client{}
+	rememberDial("neko", "https://192.168.86.15:22420", client)
+	peer := config.PeerConfig{ID: "neko", DHTPeerID: "12D3KooWF8UhVBmTEmqqbEjYg9wdQpV7E8KzAoXj7vBHrnDWBkrU"}
+	called := false
+	base, err := useOpenSession(context.Background(), peer, peer.DHTPeerID, func(_ context.Context, got string, gotClient *http.Client) error {
+		called = true
+		if got != "https://192.168.86.15:22420" || gotClient != client {
+			t.Fatalf("session = %s %p", got, gotClient)
+		}
+		return nil
+	})
+	if err != nil || !called || base != "https://192.168.86.15:22420" {
+		t.Fatalf("open session = %s %v called=%v", base, err, called)
+	}
+	_, err = useOpenSession(context.Background(), peer, peer.DHTPeerID, func(context.Context, string, *http.Client) error {
+		return context.DeadlineExceeded
+	})
+	if err == nil || errors.Is(err, ErrDialDeferred) {
+		t.Fatalf("session error = %v", err)
 	}
 }
 

@@ -23,6 +23,7 @@ var (
 	discoverLogMu       sync.Mutex
 	discoverLogAt       = map[string]time.Time{}
 	relayDiscoverLogGap = 30 * time.Second
+	relayLookupNext     time.Time
 )
 
 // SetRendezvousGroup selects the DHT namespace both members of an identity
@@ -44,22 +45,46 @@ func currentRendezvous() string {
 	return "fse-relay/" + groupID
 }
 
-func logDiscoveredRelay(id string) {
-	if id == "" {
-		return
-	}
+func relayLogAllowed(id string) bool {
 	discoverLogMu.Lock()
 	defer discoverLogMu.Unlock()
 	now := time.Now()
 	if last, ok := discoverLogAt["*"]; ok && now.Sub(last) < relayDiscoverLogGap {
-		return
+		return false
 	}
-	if last, ok := discoverLogAt[id]; ok && now.Sub(last) < 10*time.Minute {
-		return
+	if id != "" {
+		if last, ok := discoverLogAt[id]; ok && now.Sub(last) < 10*time.Minute {
+			return false
+		}
+		discoverLogAt[id] = now
 	}
 	discoverLogAt["*"] = now
-	discoverLogAt[id] = now
+	return true
+}
+
+func logDiscoveredRelay(id string) {
+	if id == "" || !relayLogAllowed(id) {
+		return
+	}
 	structuredlog.Event("info", "libp2p.relay.discover", "identified a hop relay", map[string]any{"peer": id})
+}
+
+func logRelayLookupFailed(err error) {
+	if err == nil || !relayLogAllowed("lookup-failed") {
+		return
+	}
+	structuredlog.Event("warn", "libp2p.relay.discover", "public relay lookup failed", map[string]any{"error": err.Error()})
+}
+
+func relayLookupDue() bool {
+	discoverLogMu.Lock()
+	defer discoverLogMu.Unlock()
+	now := time.Now()
+	if !relayLookupNext.IsZero() && now.Before(relayLookupNext) {
+		return false
+	}
+	relayLookupNext = now.Add(relayDiscoverLogGap)
+	return true
 }
 
 // PreferRoutableCircuits drops a relay's private addresses when that relay
@@ -163,7 +188,7 @@ func (r *Libp2pDHTRouter) watchPublicRelays() {
 	if r == nil || r.host == nil {
 		return
 	}
-	ticker := time.NewTicker(15 * time.Second)
+	ticker := time.NewTicker(relayDiscoverLogGap)
 	defer ticker.Stop()
 	for {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -199,9 +224,12 @@ func (r *Libp2pDHTRouter) findPublicRelays(ctx context.Context) {
 	if r == nil || r.discovery == nil || r.host == nil {
 		return
 	}
+	if !relayLookupDue() {
+		return
+	}
 	peers, err := r.discovery.FindPeers(ctx, PublicRelayNamespace)
 	if err != nil {
-		structuredlog.Event("warn", "libp2p.relay.discover", "public relay lookup failed", map[string]any{"error": err.Error()})
+		logRelayLookupFailed(err)
 		return
 	}
 	for found := range peers {

@@ -1,6 +1,10 @@
 package advertise
 
 import (
+	"bytes"
+	"log"
+	"net"
+	"os"
 	"strings"
 	"testing"
 
@@ -39,6 +43,91 @@ func TestPinnedPrivateAddressOffTheInterfaceIsNotAdvertised(t *testing.T) {
 	got, err := ResolveWithHost(cfg, "", "")
 	if err == nil && strings.Contains(got, "192.168.86.154") {
 		t.Fatalf("stale pin was advertised: %s", got)
+	}
+}
+
+func TestDetectHostUsesTheDefaultRouteInterface(t *testing.T) {
+	previousAddrs := listHostAddrs
+	previousRoute := readRouteTable
+	previousFIB := readFIB
+	previousDial := dialLocalSource
+	listHostAddrs = func() []hostAddr {
+		return []hostAddr{{Name: "eth0", IP: net.ParseIP("192.168.86.15")}}
+	}
+	readRouteTable = func() ([]byte, error) {
+		return []byte("Iface Destination Gateway Flags RefCnt Use Metric Mask MTU Window IRTT\neth0 00000000 0101A8C0 0003 0 0 0 00000000 0 0 0\n"), nil
+	}
+	readFIB = func() ([]byte, error) { return nil, os.ErrNotExist }
+	dialLocalSource = func(net.IP) net.IP { return nil }
+	t.Cleanup(func() {
+		listHostAddrs = previousAddrs
+		readRouteTable = previousRoute
+		readFIB = previousFIB
+		dialLocalSource = previousDial
+	})
+	if got := DetectHost(); got != "192.168.86.15" {
+		t.Fatalf("detected = %q", got)
+	}
+	cfg := config.Config{API: config.APIConfig{
+		Listen: "0.0.0.0:22420", Key: "secret",
+		AdvertiseURL: "https://192.168.86.154:22420", AdvertisePinned: true,
+	}}
+	got, err := ResolveWithHost(cfg, "", DetectHost())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != "https://192.168.86.15:22420" {
+		t.Fatalf("advertise URL = %s", got)
+	}
+}
+
+func TestRouteSourceReplacesAnEmptyInterfaceList(t *testing.T) {
+	previousAddrs := listHostAddrs
+	previousRoute := readRouteTable
+	previousFIB := readFIB
+	previousDial := dialLocalSource
+	listHostAddrs = func() []hostAddr {
+		return []hostAddr{{Name: "eth0", IP: net.ParseIP("172.17.0.2")}}
+	}
+	readRouteTable = func() ([]byte, error) {
+		return []byte("Iface Destination Gateway Flags RefCnt Use Metric Mask MTU Window IRTT\neth0 00000000 0101A8C0 0003 0 0 0 00000000 0 0 0\n"), nil
+	}
+	readFIB = func() ([]byte, error) {
+		return []byte("Main:\n |-- 192.168.86.15\n /32 host LOCAL\n"), nil
+	}
+	dialLocalSource = func(net.IP) net.IP { return net.ParseIP("192.168.86.15") }
+	t.Cleanup(func() {
+		listHostAddrs = previousAddrs
+		readRouteTable = previousRoute
+		readFIB = previousFIB
+		dialLocalSource = previousDial
+	})
+	if got := DetectHost(); got != "192.168.86.15" {
+		t.Fatalf("detected = %q", got)
+	}
+}
+
+func TestStalePinWarningIsOnceUntilTheAddressChanges(t *testing.T) {
+	var buf bytes.Buffer
+	previous := log.Writer()
+	log.SetOutput(&buf)
+	resetPinWarning()
+	t.Cleanup(func() {
+		log.SetOutput(previous)
+		resetPinWarning()
+	})
+	cfg := config.Config{API: config.APIConfig{
+		Listen: "0.0.0.0:22420", Key: "secret",
+		AdvertiseURL: "https://192.168.86.154:22420", AdvertisePinned: true,
+	}}
+	_, _ = ResolveWithHost(cfg, "", "")
+	_, _ = ResolveWithHost(cfg, "", "")
+	if strings.Count(buf.String(), "advertise.pin.stale") != 1 {
+		t.Fatalf("warnings = %q", buf.String())
+	}
+	_, _ = ResolveWithHost(cfg, "", "192.168.86.15")
+	if strings.Count(buf.String(), "advertise.pin.stale") != 2 {
+		t.Fatalf("warnings after a new detection = %q", buf.String())
 	}
 }
 

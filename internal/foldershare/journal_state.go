@@ -10,8 +10,8 @@ import (
 	"filesyncengine/internal/config"
 )
 
-// A local scan hashes every file. The reconcile loop runs every second, so
-// the scan runs on a filesystem wake or every 30s, not on every tick.
+// A local scan hashes every file. The stamp is recorded when the scan
+// finishes, so a large tree is not hashed again the moment it completes.
 const localScanInterval = 10 * time.Second
 
 var (
@@ -77,9 +77,12 @@ func RequestFullScan(folderID string) {
 		return
 	}
 	journalMu.Lock()
+	_, already := forceScan[folderID]
 	forceScan[folderID] = struct{}{}
 	journalMu.Unlock()
-	Wake()
+	if !already {
+		Wake()
+	}
 }
 
 // WakeChannel is signaled by Wake. The daemon selects on it.
@@ -113,16 +116,20 @@ func localScanDue(configPath, folderID string) bool {
 	if _, ok := forceScan[folderID]; ok {
 		delete(forceScan, folderID)
 		delete(changedPaths, folderID)
-		lastLocalScan[key] = time.Now()
 		return true
 	}
 	last := lastLocalScan[key]
 	if last.IsZero() || time.Since(last) >= localScanInterval {
 		delete(changedPaths, folderID)
-		lastLocalScan[key] = time.Now()
 		return true
 	}
 	return false
+}
+
+func noteLocalScan(configPath, folderID string) {
+	journalMu.Lock()
+	lastLocalScan[configPath+"\x00"+folderID] = time.Now()
+	journalMu.Unlock()
 }
 
 func takeChangedPaths(folderID string) []string {

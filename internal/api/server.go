@@ -1378,8 +1378,9 @@ func foldersVisibleToGUI(state State) []FolderState {
 			if foldershare.DirectoryHasFiles(folder.Path) && current.Index.TotalFiles == 0 {
 				current.ProgressLabel = "Scanning"
 				current.SyncPercent = 0
+				// One request is enough. Polling /v1/folders must not queue
+				// another full hash of every folder on each refresh.
 				foldershare.RequestFullScan(folder.ID)
-				foldershare.Wake()
 			}
 		}
 		if !current.Enabled {

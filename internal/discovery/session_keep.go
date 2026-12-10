@@ -115,11 +115,12 @@ func (r *Libp2pDHTRouter) pingIdentity(pinger *ping.PingService, misses map[peer
 		if cm := r.host.ConnManager(); cm != nil {
 			cm.Protect(id, "fse-identity")
 		}
-		// Recent bytes mean the peer is still there. A stuck stream with no
-		// ping and no fresh path is not a transfer; three misses close it.
-		if obs, ok := nat.DefaultPaths.Active(id.String()); ok && time.Since(obs.At) < 15*time.Second && peerTransferring(r.host, id) {
-			misses[id] = 0
-			continue
+		// A byte in the last ping interval means this miss is the link being
+		// busy, not the peer being gone. Older activity does not reset the
+		// count, so a stopped peer is closed in about three intervals.
+		recent := false
+		if obs, ok := nat.DefaultPaths.Active(id.String()); ok && time.Since(obs.At) < 5*time.Second && peerTransferring(r.host, id) {
+			recent = true
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		failed := false
@@ -136,6 +137,9 @@ func (r *Libp2pDHTRouter) pingIdentity(pinger *ping.PingService, misses map[peer
 		cancel()
 		if !failed {
 			misses[id] = 0
+			continue
+		}
+		if recent {
 			continue
 		}
 		misses[id]++

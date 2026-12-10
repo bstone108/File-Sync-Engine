@@ -75,6 +75,22 @@ func Dial(ctx context.Context, peer config.PeerConfig, do func(context.Context, 
 			return "", err
 		}
 	}
+	if peer.DHTPeerID != "" && peer.DHTPeerID != peer.ID {
+		if base, client, ok := cachedDial(peer.DHTPeerID); ok {
+			err := do(ctx, base, client)
+			if err == nil {
+				rememberDial(peer.ID, base, client)
+				noteStreamID(peer.ID, peer.DHTPeerID)
+				discovery.NotePeerReachable(peer.ID)
+				nat.DefaultPaths.Touch(peer.ID)
+				nat.DefaultPaths.Touch(peer.DHTPeerID)
+				return base, nil
+			}
+			if !failoverError(err) {
+				return "", err
+			}
+		}
+	}
 	stages := endpointStages(peer)
 	var last error
 	var earlier string
