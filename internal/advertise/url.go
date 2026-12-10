@@ -436,19 +436,27 @@ type hostAddr struct {
 }
 
 var (
-	listHostAddrs   = defaultListHostAddrs
-	readFIB         = func() ([]byte, error) { return os.ReadFile("/proc/net/fib_trie") }
-	dialLocalSource = defaultDialLocalSource
+	listHostAddrs      = defaultListHostAddrs
+	listInterfaceAddrs = defaultInterfaceAddrs
+	readFIB            = func() ([]byte, error) { return os.ReadFile("/proc/net/fib_trie") }
+	dialLocalSource    = defaultDialLocalSource
 )
 
 func defaultListHostAddrs() []hostAddr {
+	return listInterfaceAddrs(false)
+}
+
+func defaultInterfaceAddrs(includeLoopback bool) []hostAddr {
 	ifaces, err := net.Interfaces()
 	if err != nil {
 		return nil
 	}
 	var out []hostAddr
 	for _, iface := range ifaces {
-		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+		if iface.Flags&net.FlagUp == 0 {
+			continue
+		}
+		if !includeLoopback && iface.Flags&net.FlagLoopback != 0 {
 			continue
 		}
 		addrs, err := iface.Addrs()
