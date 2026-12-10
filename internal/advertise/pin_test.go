@@ -131,6 +131,20 @@ func TestStalePinWarningIsOnceUntilTheAddressChanges(t *testing.T) {
 	}
 }
 
+func TestLinkLocalOnTheLoopbackInterfaceIsNotRemoteProof(t *testing.T) {
+	previous := listInterfaceAddrs
+	listInterfaceAddrs = func(includeLoopback bool) []hostAddr {
+		if !includeLoopback {
+			return nil
+		}
+		return []hostAddr{{Name: "lo0", IP: net.ParseIP("fe80::1")}}
+	}
+	t.Cleanup(func() { listInterfaceAddrs = previous })
+	if DialbackProvesRemoteReachability("fe80::1") {
+		t.Fatal("fe80::1 on lo0 counted as remote reachability")
+	}
+}
+
 func TestObservedForeignLANIsNotAdopted(t *testing.T) {
 	urls := observationURLs(config.Config{API: config.APIConfig{Listen: "0.0.0.0:22420"}}, Observations{
 		ObservedIPs: []string{"192.168.1.101"},

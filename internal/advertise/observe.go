@@ -777,7 +777,9 @@ func hostOnInterface(ip net.IP) bool {
 	if ip == nil {
 		return false
 	}
-	for _, addr := range listHostAddrs() {
+	// Include the loopback interface. macOS puts fe80::1 on lo0, and a
+	// dial-back to that address is not proof that a remote peer reached us.
+	for _, addr := range listInterfaceAddrs(true) {
 		if addr.IP == nil || routing.ContainerInterface(addr.Name) {
 			continue
 		}
