@@ -1342,46 +1342,98 @@ func peerHasFilesWeLack(state State, folderID, localHash string) bool {
 		if peer.Status != "connected" {
 			continue
 		}
-		for _, folder := range peer.Metadata.Folders {
-			if folder.FolderID != folderID {
-				continue
-			}
-			remote := foldershare.CanonicalStateHash(folder.PeerStateHash)
-			if remote == foldershare.EmptyContentHash {
-				continue
-			}
-			if remote != local {
-				return true
-			}
+		folder, found := peerFolderMetadata(state, peer, folderID)
+		if !found {
+			continue
+		}
+		remote := foldershare.CanonicalStateHash(folder.PeerStateHash)
+		if remote == foldershare.EmptyContentHash {
+			continue
+		}
+		if remote != local {
+			return true
 		}
 	}
 	return false
 }
 
+func folderLocalHash(state State, folderID, localHash string) string {
+	if hash := foldershare.JournalHash(state.ConfigPath, folderID); hash != "" {
+		return hash
+	}
+	return localHash
+}
+
+func peerFolderMetadata(state State, peer PeerState, folderID string) (PeerFolderMetadataStatus, bool) {
+	for _, folder := range peer.Metadata.Folders {
+		if folder.FolderID != folderID {
+			continue
+		}
+		if strings.TrimSpace(state.ConfigPath) != "" {
+			return fillPeerFolderMetadata(state.ConfigPath, peer.ID, folder), true
+		}
+		folder.InSync = folder.PeerStateHash != "" && foldershare.StateHashesMatch(folder.PeerStateHash, folder.LocalStateHash)
+		return folder, true
+	}
+	if strings.TrimSpace(state.ConfigPath) == "" {
+		return PeerFolderMetadataStatus{}, false
+	}
+	return fillPeerFolderMetadata(state.ConfigPath, peer.ID, PeerFolderMetadataStatus{FolderID: folderID}), true
+}
+
 func folderOutOfSyncWithPeers(state State, folderID string, current FolderState) bool {
-	if peerHasFilesWeLack(state, folderID, current.Sync.LocalStateHash) {
+	localHash := folderLocalHash(state, folderID, current.Sync.LocalStateHash)
+	if peerHasFilesWeLack(state, folderID, localHash) {
 		return true
 	}
-	localHash := foldershare.CanonicalStateHash(current.Sync.LocalStateHash)
+	localHash = foldershare.CanonicalStateHash(localHash)
 	localFiles := current.Index.TotalFiles
 	for _, peer := range state.PeersState {
 		if peer.Status != "connected" && peer.Status != "configured" {
 			continue
 		}
-		found := false
-		for _, folder := range peer.Metadata.Folders {
-			if folder.FolderID != folderID {
-				continue
-			}
-			found = true
-			if !folder.InSync {
+		folder, found := peerFolderMetadata(state, peer, folderID)
+		if !found {
+			if localFiles > 0 && peer.Status == "connected" {
 				return true
 			}
-			if folder.PeerStateHash != "" && foldershare.CanonicalStateHash(folder.PeerStateHash) != localHash {
-				return true
-			}
+			continue
 		}
-		if !found && localFiles > 0 && (peer.Status == "connected") {
+		if folder.PeerStateHash == "" {
+			if localFiles > 0 && peer.Status == "connected" {
+				return true
+			}
+			continue
+		}
+		if !folder.InSync {
+			return true
+		}
+		if foldershare.CanonicalStateHash(folder.PeerStateHash) != localHash {
+			return true
+		}
+	}
+	return false
+}
+
+func folderLocallyComplete(current FolderState) bool {
+	if current.ProgressLabel == "Scanning" || current.ProgressLabel == "Paused" || current.ProgressLabel == "Not scanned" {
+		return false
+	}
+	if current.Index.UnknownFiles > 0 || current.Index.UnverifiedSeedFiles > 0 || current.Index.QueuedHashJobs > 0 || current.Index.ActiveHashJobs > 0 {
+		return false
+	}
+	if current.Sync.MetadataCatchupPending || current.Sync.DeferredDeletes > 0 {
+		return false
+	}
+	if current.Index.TotalFiles == 0 && current.LocalBytes == 0 {
+		return current.Index.Scanned
+	}
+	return current.Index.TotalFiles > 0 && current.Index.VerifiedFiles == current.Index.TotalFiles
+}
+
+func folderTransferActive(state State) bool {
+	for _, peer := range state.PeersState {
+		if transferprogress.Get(peer.ID).Active {
 			return true
 		}
 	}
@@ -1446,9 +1498,13 @@ func foldersVisibleToGUI(state State) []FolderState {
 				}
 			}
 		}
-		if folderOutOfSyncWithPeers(state, folder.ID, current) && current.ProgressLabel == "Up to date" {
+		outOfSync := folderOutOfSyncWithPeers(state, folder.ID, current)
+		if outOfSync && current.ProgressLabel == "Up to date" {
 			current.ProgressLabel = "Syncing"
 			current.SyncPercent = 0
+		} else if current.Enabled && !outOfSync && folderLocallyComplete(current) && current.ProgressLabel != "Scanning" && !folderTransferActive(state) {
+			current.ProgressLabel = "Up to date"
+			current.SyncPercent = 100
 		}
 		if !current.Enabled {
 			current.Status = "paused"
@@ -1456,7 +1512,7 @@ func foldersVisibleToGUI(state State) []FolderState {
 			current.SyncPercent = 0
 		} else if targets := foldershare.TargetCount(cfg, state.ConfigPath, folder); targets == 0 && (current.Status == "" || current.Status == "configured" || current.Status == "not shared") {
 			current.Status = "not shared"
-		} else if targets > 0 && (current.Status == "" || current.Status == "configured" || current.Status == "not shared") {
+		} else if targets > 0 {
 			if current.ProgressLabel == "Up to date" {
 				current.Status = "idle"
 			} else {

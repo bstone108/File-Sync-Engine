@@ -91,14 +91,13 @@ func stalePrivatePin(saved, detectedHost string) bool {
 		return false
 	}
 	detectedHost = strings.TrimSpace(hostOf(detectedHost))
+	// Docker bridge containers often cannot see the host LAN address, so
+	// DetectHost returns "". An empty detection is not evidence that a
+	// pinned private LAN address is stale.
 	if detectedHost == "" {
-		detectedHost = strings.TrimSpace(detectedHost)
+		return false
 	}
-	if detectedHost != "" && !strings.EqualFold(savedHost, detectedHost) {
-		return true
-	}
-	// The pinned LAN address is not on a local interface anymore.
-	return !hostOnInterface(ip)
+	return !strings.EqualFold(savedHost, detectedHost)
 }
 
 func hostOf(raw string) string {

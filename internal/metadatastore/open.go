@@ -150,12 +150,24 @@ func ReloadStore(current Identity, currentStore state.JSONStore, next config.Con
 	if !ReloadNeeded(current, next, configPath) {
 		return currentStore, "", current, false, nil
 	}
+	nextIdentity := CurrentIdentity(next, configPath)
+	// Adding or removing a folder changes Identity.Folders, but the existing
+	// per-folder Badger handles still hold directory locks. Reopening every
+	// folder would fail with "Cannot acquire directory lock" on unchanged
+	// folders. Reuse the live store and open or close only the folders that
+	// actually changed.
+	if current.Backend == nextIdentity.Backend && current.Path == nextIdentity.Path && next.Metadata.PerFolder {
+		if err := AdoptFolders(next, configPath, currentStore); err != nil {
+			return currentStore, "", current, false, err
+		}
+		return currentStore, current.Path, nextIdentity, true, nil
+	}
 	nextStore, openedPath, err := open(next, configPath)
 	if err != nil {
 		return currentStore, "", current, false, err
 	}
 	_ = currentStore.Close()
-	return nextStore, openedPath, CurrentIdentity(next, configPath), true, nil
+	return nextStore, openedPath, nextIdentity, true, nil
 }
 
 func EffectiveBackend(cfg config.Config) config.MetadataBackend {

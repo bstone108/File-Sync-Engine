@@ -30,19 +30,22 @@ func TestPinnedPrivateAdvertiseYieldsToDetectedAddress(t *testing.T) {
 	}
 }
 
-func TestPinnedPrivateAddressOffTheInterfaceIsNotAdvertised(t *testing.T) {
+func TestPinnedPrivateAddressIsKeptWhenDetectionIsEmpty(t *testing.T) {
 	cfg := config.Config{
-		NodeName: "kiki",
+		NodeName: "neko",
 		API: config.APIConfig{
 			Listen:          "0.0.0.0:22420",
 			Key:             "secret",
-			AdvertiseURL:    "https://192.168.86.154:22420",
+			AdvertiseURL:    "https://192.168.1.206:22420",
 			AdvertisePinned: true,
 		},
 	}
 	got, err := ResolveWithHost(cfg, "", "")
-	if err == nil && strings.Contains(got, "192.168.86.154") {
-		t.Fatalf("stale pin was advertised: %s", got)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != "https://192.168.1.206:22420" {
+		t.Fatalf("pinned LAN address was dropped when detection was empty: %s", got)
 	}
 }
 
@@ -122,12 +125,61 @@ func TestStalePinWarningIsOnceUntilTheAddressChanges(t *testing.T) {
 	}}
 	_, _ = ResolveWithHost(cfg, "", "")
 	_, _ = ResolveWithHost(cfg, "", "")
+	if strings.Count(buf.String(), "advertise.pin.stale") != 0 {
+		t.Fatalf("empty detection warned about a pin: %q", buf.String())
+	}
+	_, _ = ResolveWithHost(cfg, "", "192.168.86.15")
+	_, _ = ResolveWithHost(cfg, "", "192.168.86.15")
 	if strings.Count(buf.String(), "advertise.pin.stale") != 1 {
 		t.Fatalf("warnings = %q", buf.String())
 	}
-	_, _ = ResolveWithHost(cfg, "", "192.168.86.15")
+	_, _ = ResolveWithHost(cfg, "", "192.168.86.20")
 	if strings.Count(buf.String(), "advertise.pin.stale") != 2 {
 		t.Fatalf("warnings after a new detection = %q", buf.String())
+	}
+}
+
+func TestEmptyDetectionDoesNotMarkAPinnedLANAddressStale(t *testing.T) {
+	var buf bytes.Buffer
+	previous := log.Writer()
+	log.SetOutput(&buf)
+	resetPinWarning()
+	t.Cleanup(func() {
+		log.SetOutput(previous)
+		resetPinWarning()
+	})
+	if stalePrivatePin("https://192.168.1.206:22420", "") {
+		t.Fatal("empty detection treated a pinned LAN address as stale")
+	}
+	if stalePrivatePin("https://192.168.1.206:22420", "192.168.1.206") {
+		t.Fatal("matching detection treated a pinned LAN address as stale")
+	}
+	if !stalePrivatePin("https://192.168.1.206:22420", "192.168.1.50") {
+		t.Fatal("mismatched detection did not treat a pinned LAN address as stale")
+	}
+	cfg := config.Config{API: config.APIConfig{
+		Listen: "0.0.0.0:22420", Key: "secret",
+		AdvertiseURL: "https://192.168.1.206:22420", AdvertisePinned: true,
+	}}
+	got, err := ResolveWithHost(cfg, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != "https://192.168.1.206:22420" {
+		t.Fatalf("advertise URL = %s", got)
+	}
+	if strings.Contains(buf.String(), "advertise.pin.stale") {
+		t.Fatalf("empty detection logged a stale pin: %q", buf.String())
+	}
+	got, err = ResolveWithHost(cfg, "", "192.168.1.50")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != "https://192.168.1.50:22420" {
+		t.Fatalf("mismatched pin was kept: %s", got)
+	}
+	if !strings.Contains(buf.String(), `"detected":"192.168.1.50"`) {
+		t.Fatalf("mismatch warning = %q", buf.String())
 	}
 }
 
