@@ -137,6 +137,57 @@ func TestReloadStorePreservesCurrentStoreWhenIdentityUnchangedOrOpenFails(t *tes
 	}
 }
 
+func TestReloadStoreReusesOpenPerFolderBadgerHandlesWhenFoldersChange(t *testing.T) {
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "config.jsonc")
+	cfg := config.Config{
+		Metadata: config.MetadataConfig{Backend: config.MetadataBackendBadger, PerFolder: true, Path: "metadata"},
+		Folders:  []config.FolderConfig{{ID: "fse-test", Path: filepath.Join(dir, "fse-test")}},
+	}
+	store, path, err := Open(cfg, configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := store.SavePeerFolderState("neko", state.FolderSummary{FolderID: "fse-test", Cursor: 2, Files: 1, StateHash: "abc"}); err != nil {
+		t.Fatal(err)
+	}
+	identity := CurrentIdentity(cfg, configPath)
+	cfg.Folders = append(cfg.Folders, config.FolderConfig{ID: "live-1225a", Path: filepath.Join(dir, "live-1225a")})
+
+	gotStore, gotPath, gotIdentity, reloaded, err := ReloadStore(identity, store, cfg, configPath, Open)
+	if err != nil {
+		t.Fatalf("runtime folder add reopened a locked Badger store: %v", err)
+	}
+	if !reloaded {
+		t.Fatal("folder-set change was not reported as a reload")
+	}
+	if gotPath != path {
+		t.Fatalf("path = %q, want %q", gotPath, path)
+	}
+	if gotIdentity != CurrentIdentity(cfg, configPath) {
+		t.Fatalf("identity = %#v, want %#v", gotIdentity, CurrentIdentity(cfg, configPath))
+	}
+	if err := gotStore.SavePeerFolderState("neko", state.FolderSummary{FolderID: "fse-test", Cursor: 3, Files: 1, StateHash: "def"}); err != nil {
+		t.Fatalf("existing folder store was not reused: %v", err)
+	}
+	if err := gotStore.SavePeerFolderState("neko", state.FolderSummary{FolderID: "live-1225a", Cursor: 1, Files: 1, StateHash: "ghi"}); err != nil {
+		t.Fatalf("runtime folder store was not opened: %v", err)
+	}
+
+	cfg.Folders = cfg.Folders[:1]
+	gotStore, _, gotIdentity, reloaded, err = ReloadStore(gotIdentity, gotStore, cfg, configPath, Open)
+	if err != nil {
+		t.Fatalf("runtime folder remove reopened a locked Badger store: %v", err)
+	}
+	if !reloaded || gotIdentity != CurrentIdentity(cfg, configPath) {
+		t.Fatalf("remove reload = identity:%#v reloaded:%v", gotIdentity, reloaded)
+	}
+	if err := gotStore.SavePeerFolderState("neko", state.FolderSummary{FolderID: "fse-test", Cursor: 4, Files: 1, StateHash: "jkl"}); err != nil {
+		t.Fatalf("remaining folder store was closed during removal: %v", err)
+	}
+}
+
 func TestCompactionStatePathUsesConfiguredMetadataStorePath(t *testing.T) {
 	configPath := filepath.Join(t.TempDir(), "config.jsonc")
 	cfg := config.Config{Metadata: config.MetadataConfig{Backend: config.MetadataBackendBadger, Path: "metadata/main.badger"}}

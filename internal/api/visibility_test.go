@@ -539,6 +539,145 @@ func TestTransferCountsDoNotClaimDirectWhenNothingMoved(t *testing.T) {
 	}
 }
 
+func TestFoldersBecomeIdleWhenJournalHashesMatchPeers(t *testing.T) {
+	transferprogress.Reset()
+	t.Cleanup(transferprogress.Reset)
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "config.json")
+	fseTest := filepath.Join(dir, "fse-test")
+	live := filepath.Join(dir, "live-1225a")
+	for _, folderPath := range []string{fseTest, live} {
+		if err := os.MkdirAll(folderPath, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(folderPath, "a.txt"), []byte("abc"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfg := config.Config{
+		NodeName: "kiki",
+		API:      config.APIConfig{Key: "secret"},
+		Folders: []config.FolderConfig{
+			{ID: "fse-test", Path: fseTest, Enabled: true, SharedWith: []string{"neko"}},
+			{ID: "live-1225a", Path: live, Enabled: true, SharedWith: []string{"neko"}},
+		},
+		Peers: []config.PeerConfig{{
+			ID: "neko", APIKey: "remote",
+			Endpoints: []config.EndpointConfig{{Kind: "manual", Address: "https://neko.local:22420", Authenticated: true}},
+		}},
+	}
+	encoded, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(configPath, encoded, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	journalDir := filepath.Join(dir, "sync-journals")
+	if err := os.MkdirAll(journalDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	body := []byte("{\"cursor\":4,\"entries\":[{\"path\":\"a.txt\",\"sha256\":\"abc\",\"size\":4,\"cursor\":4,\"blocks\":[{\"index\":0,\"offset\":0,\"size\":4,\"hash\":\"abc\"}]}]}\n")
+	for _, id := range []string{"fse-test", "live-1225a"} {
+		if err := os.WriteFile(filepath.Join(journalDir, id+".json"), body, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(journalDir, id+".json.cursors"), []byte("{\"neko\":4}\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fseHash := foldershare.JournalHash(configPath, "fse-test")
+	liveHash := foldershare.JournalHash(configPath, "live-1225a")
+	server := NewServer(State{
+		NodeName:   "kiki",
+		ConfigPath: configPath,
+		FoldersState: []FolderState{
+			{ID: "fse-test", Status: "syncing", ProgressLabel: "Syncing", SyncPercent: 0, Sync: FolderSyncState{LocalStateHash: emptyStateHash}},
+			{ID: "live-1225a", Status: "syncing", ProgressLabel: "Syncing", SyncPercent: 0, Sync: FolderSyncState{LocalStateHash: emptyStateHash}},
+		},
+		PeersState: []PeerState{{
+			ID: "neko", Status: "connected",
+			Metadata: PeerMetadataState{Folders: []PeerFolderMetadataStatus{
+				{FolderID: "fse-test", PeerCursor: 4, PeerStateHash: fseHash, LocalStateHash: emptyStateHash, InSync: false},
+				{FolderID: "live-1225a", PeerCursor: 4, PeerStateHash: liveHash, LocalStateHash: emptyStateHash, InSync: false},
+			}},
+		}},
+	}, "secret")
+	req := httptest.NewRequest(http.MethodGet, "/v1/folders", nil)
+	req.Header.Set("X-FSE-API-Key", "secret")
+	w := httptest.NewRecorder()
+	server.Router().ServeHTTP(w, req)
+	var folders []FolderState
+	if err := json.Unmarshal(w.Body.Bytes(), &folders); err != nil {
+		t.Fatal(err)
+	}
+	if len(folders) != 2 {
+		t.Fatalf("folders = %+v", folders)
+	}
+	for _, folder := range folders {
+		if folder.Status != "idle" || folder.ProgressLabel != "Up to date" || folder.SyncPercent != 100 {
+			t.Fatalf("folder %s stayed syncing after peers matched: %+v", folder.ID, folder)
+		}
+	}
+}
+
+func TestFolderStatusStaysSyncingWhenLocalFilesAreMissing(t *testing.T) {
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "config.json")
+	folderPath := filepath.Join(dir, "share")
+	if err := os.MkdirAll(folderPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Config{
+		NodeName: "kiki",
+		API:      config.APIConfig{Key: "secret"},
+		Folders:  []config.FolderConfig{{ID: "docs", Path: folderPath, Enabled: true, SharedWith: []string{"neko"}}},
+		Peers: []config.PeerConfig{{
+			ID: "neko", APIKey: "remote",
+			Endpoints: []config.EndpointConfig{{Kind: "manual", Address: "https://neko.local:22420", Authenticated: true}},
+		}},
+	}
+	encoded, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(configPath, encoded, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	journal := filepath.Join(dir, "sync-journals", "docs.json")
+	if err := os.MkdirAll(filepath.Dir(journal), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(journal, []byte("{\"entries\":[]}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	server := NewServer(State{
+		ConfigPath: configPath,
+		FoldersState: []FolderState{{
+			ID: "docs", Status: "syncing", ProgressLabel: "Syncing", SyncPercent: 0,
+			Index: FolderIndexState{Scanned: true},
+			Sync:  FolderSyncState{LocalStateHash: emptyStateHash},
+		}},
+		PeersState: []PeerState{{
+			ID: "neko", Status: "connected",
+			Metadata: PeerMetadataState{Folders: []PeerFolderMetadataStatus{{
+				FolderID: "docs", PeerStateHash: "ffff", LocalStateHash: emptyStateHash, InSync: false,
+			}}},
+		}},
+	}, "secret")
+	req := httptest.NewRequest(http.MethodGet, "/v1/folders", nil)
+	req.Header.Set("X-FSE-API-Key", "secret")
+	w := httptest.NewRecorder()
+	server.Router().ServeHTTP(w, req)
+	var folders []FolderState
+	if err := json.Unmarshal(w.Body.Bytes(), &folders); err != nil {
+		t.Fatal(err)
+	}
+	if len(folders) != 1 || folders[0].ProgressLabel == "Up to date" || folders[0].Status == "idle" {
+		t.Fatalf("missing files reported up to date: %+v", folders)
+	}
+}
+
 func TestPinnedAdvertiseURLReplacesTheLiveStatusImmediately(t *testing.T) {
 	dir := t.TempDir()
 	configPath := filepath.Join(dir, "config.json")
