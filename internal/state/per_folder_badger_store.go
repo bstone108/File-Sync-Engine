@@ -1,16 +1,19 @@
 package state
 
 import (
+	"errors"
 	"fmt"
+	"strings"
+	"time"
+
+	"github.com/dgraph-io/badger/v4"
 
 	"filesyncengine/internal/block"
 )
 
-func (b perFolderBadgerBackend) snapshotStores() map[string]JSONStore {
-	if b.mu != nil {
-		b.mu.RLock()
-		defer b.mu.RUnlock()
-	}
+const perFolderSaveAttempts = 8
+
+func (b perFolderBadgerBackend) copyStoresLocked() map[string]JSONStore {
 	out := make(map[string]JSONStore, len(b.stores))
 	for id, store := range b.stores {
 		out[id] = store
@@ -19,10 +22,17 @@ func (b perFolderBadgerBackend) snapshotStores() map[string]JSONStore {
 }
 
 func (b perFolderBadgerBackend) Load() (snapshot, error) {
+	if b.mu != nil {
+		b.mu.RLock()
+		defer b.mu.RUnlock()
+	}
 	merged := snapshot{Folders: map[string]map[string]block.Manifest{}}
-	for _, store := range b.snapshotStores() {
-		child, err := store.load()
+	for _, store := range b.copyStoresLocked() {
+		child, err := loadFolderStore(store)
 		if err != nil {
+			if isBadgerClosed(err) {
+				continue
+			}
 			return snapshot{}, err
 		}
 		mergeSnapshot(&merged, normalizeLoadedSnapshot(child))
@@ -31,13 +41,88 @@ func (b perFolderBadgerBackend) Load() (snapshot, error) {
 }
 
 func (b perFolderBadgerBackend) Save(snap snapshot) error {
+	if b.mu != nil {
+		b.mu.RLock()
+		defer b.mu.RUnlock()
+	}
 	normalized := normalizeLoadedSnapshot(snap)
-	for folderID, store := range b.snapshotStores() {
-		if err := store.save(snapshotForFolder(normalized, folderID)); err != nil {
-			return fmt.Errorf("save per-folder metadata %s: %w", folderID, err)
+	for folderID, store := range b.copyStoresLocked() {
+		if err := savePerFolderSnapshot(folderID, store, snapshotForFolder(normalized, folderID)); err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+func loadFolderStore(store JSONStore) (snap snapshot, err error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			if isBadgerClosedPanic(recovered) {
+				err = badger.ErrDBClosed
+				return
+			}
+			panic(recovered)
+		}
+	}()
+	return store.load()
+}
+
+func savePerFolderSnapshot(folderID string, store JSONStore, snap snapshot) error {
+	var err error
+	for attempt := 0; attempt < perFolderSaveAttempts; attempt++ {
+		err = saveFolderStore(store, snap)
+		if err == nil {
+			return nil
+		}
+		if isBadgerClosed(err) {
+			// Folder teardown closes the database before the directory is
+			// removed. A concurrent save must not fail the remaining folders.
+			return nil
+		}
+		if !isBadgerConflict(err) {
+			return fmt.Errorf("save per-folder metadata %s: %w", folderID, err)
+		}
+		time.Sleep(time.Duration(attempt+1) * 5 * time.Millisecond)
+	}
+	return fmt.Errorf("save per-folder metadata %s: %w", folderID, err)
+}
+
+func saveFolderStore(store JSONStore, snap snapshot) (err error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			if isBadgerClosedPanic(recovered) {
+				err = badger.ErrDBClosed
+				return
+			}
+			panic(recovered)
+		}
+	}()
+	return store.save(snap)
+}
+
+func isBadgerClosed(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, badger.ErrDBClosed) || strings.Contains(err.Error(), badger.ErrDBClosed.Error())
+}
+
+func isBadgerConflict(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, badger.ErrConflict) || strings.Contains(err.Error(), badger.ErrConflict.Error())
+}
+
+func isBadgerClosedPanic(recovered any) bool {
+	switch value := recovered.(type) {
+	case error:
+		return isBadgerClosed(value)
+	case string:
+		return strings.Contains(value, badger.ErrDBClosed.Error())
+	default:
+		return false
+	}
 }
 
 func (b perFolderBadgerBackend) Close() error {
@@ -56,10 +141,17 @@ func (b perFolderBadgerBackend) Close() error {
 }
 
 func (b perFolderBadgerBackend) FindBlocks(size int, hash []byte) ([]BlockRef, error) {
+	if b.mu != nil {
+		b.mu.RLock()
+		defer b.mu.RUnlock()
+	}
 	refs := make([]BlockRef, 0)
-	for folderID, store := range b.snapshotStores() {
+	for folderID, store := range b.copyStoresLocked() {
 		matches, err := store.FindBlocks(size, hash)
 		if err != nil {
+			if isBadgerClosed(err) {
+				continue
+			}
 			return nil, fmt.Errorf("find per-folder metadata blocks %s: %w", folderID, err)
 		}
 		refs = append(refs, matches...)
@@ -68,7 +160,11 @@ func (b perFolderBadgerBackend) FindBlocks(size int, hash []byte) ([]BlockRef, e
 }
 
 func (b perFolderBadgerBackend) ListBlockRefs(folderID string) ([]BlockRef, error) {
-	stores := b.snapshotStores()
+	if b.mu != nil {
+		b.mu.RLock()
+		defer b.mu.RUnlock()
+	}
+	stores := b.copyStoresLocked()
 	if folderID != "" {
 		store, ok := stores[folderID]
 		if !ok {
@@ -76,6 +172,9 @@ func (b perFolderBadgerBackend) ListBlockRefs(folderID string) ([]BlockRef, erro
 		}
 		refs, err := store.ListBlockRefs(folderID)
 		if err != nil {
+			if isBadgerClosed(err) {
+				return nil, nil
+			}
 			return nil, fmt.Errorf("list per-folder metadata block refs %s: %w", folderID, err)
 		}
 		return sortBlockRefs(refs), nil
@@ -84,6 +183,9 @@ func (b perFolderBadgerBackend) ListBlockRefs(folderID string) ([]BlockRef, erro
 	for currentFolderID, store := range stores {
 		folderRefs, err := store.ListBlockRefs(currentFolderID)
 		if err != nil {
+			if isBadgerClosed(err) {
+				continue
+			}
 			return nil, fmt.Errorf("list per-folder metadata block refs %s: %w", currentFolderID, err)
 		}
 		refs = append(refs, folderRefs...)
