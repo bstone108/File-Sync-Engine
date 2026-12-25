@@ -1335,6 +1335,17 @@ func (s JSONStore) ChangesSinceLimit(folderID string, cursor uint64, maxChanges 
 	if err := metadataCompactionCursorError(snap, folderID, cursor); err != nil {
 		return FolderChanges{}, err
 	}
+	localCursor := snap.Cursors[folderID]
+	if cursor > localCursor {
+		// foldershare journal cursors are independent of the metadata store.
+		// A requester that is ahead of local metadata must not be rewound to
+		// an empty snapshot hash.
+		summary, err := folderSummary(snap, folderID)
+		if err != nil {
+			return FolderChanges{}, err
+		}
+		return FolderChanges{FolderID: folderID, FromCursor: cursor, ToCursor: cursor, StateHash: summary.StateHash, Changes: []FolderChange{}}, nil
+	}
 	changes := make([]FolderChange, 0)
 	for rel, rev := range snap.Revisions[folderID] {
 		if rev <= cursor {
@@ -1391,6 +1402,7 @@ func (s JSONStore) SavePeerFolderState(peerID string, summary FolderSummary) err
 	if snap.PeerStates[peerID] == nil {
 		snap.PeerStates[peerID] = map[string]FolderSummary{}
 	}
+	summary = preservePeerFolderSummary(snap.PeerStates[peerID][summary.FolderID], summary)
 	snap.PeerStates[peerID][summary.FolderID] = summary
 	if snap.PeerCursors == nil {
 		snap.PeerCursors = map[string]map[string]uint64{}
@@ -1518,12 +1530,19 @@ func (s JSONStore) ApplyPeerFolderChanges(peerID string, changes FolderChanges) 
 			return fmt.Errorf("unknown peer metadata change kind %q", change.Kind)
 		}
 	}
+	if changes.ToCursor < changes.FromCursor {
+		return fmt.Errorf("peer metadata cursor rewind for %s/%s: %d -> %d", peerID, changes.FolderID, changes.FromCursor, changes.ToCursor)
+	}
+	existing := snap.PeerStates[peerID][changes.FolderID]
 	candidate.PeerCursors[peerID][changes.FolderID] = changes.ToCursor
 	summary, err := peerFolderSummary(candidate, peerID, changes.FolderID)
 	if err != nil {
 		return err
 	}
-	if summary.StateHash != changes.StateHash {
+	if hasIndexedPeerSummary(existing) && unindexedEmptySummary(summary) && len(changes.Changes) == 0 {
+		summary = existing
+		candidate.PeerCursors[peerID][changes.FolderID] = existing.Cursor
+	} else if summary.StateHash != changes.StateHash {
 		return fmt.Errorf("peer metadata state hash mismatch for %s/%s", peerID, changes.FolderID)
 	}
 	candidate.PeerStates[peerID][changes.FolderID] = summary
@@ -1856,6 +1875,7 @@ func (s JSONStore) ReplacePeerFolderFromFullRefresh(peerID string, folderID stri
 		}
 		snap.PeerRevisions[peerID][folderID][rel] = rev
 	}
+	summary = preservePeerFolderSummary(snap.PeerStates[peerID][folderID], summary)
 	snap.PeerCursors[peerID][folderID] = summary.Cursor
 	snap.PeerStates[peerID][folderID] = summary
 	snap.PeerApplyCheckpoints[peerID][folderID] = PeerApplyCheckpoint{FolderID: folderID, FromCursor: 0, ToCursor: summary.Cursor, ChangeCount: len(manifests), LastVerifiedCursor: summary.Cursor, LastVerifiedStateHash: summary.StateHash}

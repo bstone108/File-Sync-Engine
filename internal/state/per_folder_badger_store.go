@@ -1,10 +1,16 @@
 package state
 
 import (
+	"errors"
 	"fmt"
+	"time"
+
+	"github.com/dgraph-io/badger/v4"
 
 	"filesyncengine/internal/block"
 )
+
+const perFolderSaveAttempts = 8
 
 func (b perFolderBadgerBackend) snapshotStores() map[string]JSONStore {
 	if b.mu != nil {
@@ -23,6 +29,9 @@ func (b perFolderBadgerBackend) Load() (snapshot, error) {
 	for _, store := range b.snapshotStores() {
 		child, err := store.load()
 		if err != nil {
+			if isBadgerClosed(err) {
+				continue
+			}
 			return snapshot{}, err
 		}
 		mergeSnapshot(&merged, normalizeLoadedSnapshot(child))
@@ -33,11 +42,35 @@ func (b perFolderBadgerBackend) Load() (snapshot, error) {
 func (b perFolderBadgerBackend) Save(snap snapshot) error {
 	normalized := normalizeLoadedSnapshot(snap)
 	for folderID, store := range b.snapshotStores() {
-		if err := store.save(snapshotForFolder(normalized, folderID)); err != nil {
-			return fmt.Errorf("save per-folder metadata %s: %w", folderID, err)
+		if err := savePerFolderSnapshot(folderID, store, snapshotForFolder(normalized, folderID)); err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+func savePerFolderSnapshot(folderID string, store JSONStore, snap snapshot) error {
+	var err error
+	for attempt := 0; attempt < perFolderSaveAttempts; attempt++ {
+		err = store.save(snap)
+		if err == nil {
+			return nil
+		}
+		if isBadgerClosed(err) {
+			// Folder teardown closes the database before the directory is
+			// removed. A concurrent save must not fail the remaining folders.
+			return nil
+		}
+		if !errors.Is(err, badger.ErrConflict) {
+			return fmt.Errorf("save per-folder metadata %s: %w", folderID, err)
+		}
+		time.Sleep(time.Duration(attempt+1) * 5 * time.Millisecond)
+	}
+	return fmt.Errorf("save per-folder metadata %s: %w", folderID, err)
+}
+
+func isBadgerClosed(err error) bool {
+	return err != nil && (errors.Is(err, badger.ErrDBClosed) || err.Error() == badger.ErrDBClosed.Error())
 }
 
 func (b perFolderBadgerBackend) Close() error {

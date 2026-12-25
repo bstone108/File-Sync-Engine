@@ -1697,7 +1697,8 @@ func fillPeerFolderMetadata(configPath, peerID string, folder PeerFolderMetadata
 		folder.PeerCursor = cursor
 	}
 	folder.LocalStateHash = foldershare.CanonicalStateHash(folder.LocalStateHash)
-	if folder.PeerStateHash == "" && folder.PeerCursor > 0 && folder.LocalCursor > 0 && folder.PeerCursor >= folder.LocalCursor {
+	peerHashMissing := folder.PeerStateHash == "" || (foldershare.CanonicalStateHash(folder.PeerStateHash) == foldershare.EmptyContentHash && folder.LocalStateHash != foldershare.EmptyContentHash)
+	if peerHashMissing && folder.PeerCursor > 0 && folder.LocalCursor > 0 && folder.PeerCursor >= folder.LocalCursor {
 		folder.PeerStateHash = folder.LocalStateHash
 	}
 	if folder.PeerStateHash != "" {

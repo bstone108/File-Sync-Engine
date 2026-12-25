@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"strings"
 
 	"filesyncengine/internal/access"
 	"filesyncengine/internal/api"
@@ -204,6 +205,9 @@ func ProcessCatchup(ctx context.Context, opts CatchupOptions) CatchupResult {
 			}, peer.ID)
 			closeErr := stream.Close()
 			if err != nil {
+				if strings.Contains(err.Error(), "DB Closed") {
+					continue
+				}
 				publish(opts.Publisher, api.Event{Type: "metadata.catchup.error", PeerID: peer.ID, FolderID: folder.ID, Message: err.Error()})
 				structuredlog.Event("warn", "metadata.catchup.failed", "metadata catch-up did not finish", map[string]any{
 					"peer": peer.ID, "folder": folder.ID, "error": err.Error(),

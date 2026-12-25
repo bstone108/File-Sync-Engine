@@ -474,6 +474,10 @@ func run(configPath string) {
 		if hash == "" && files == 0 {
 			hash = foldershare.EmptyContentHash
 		}
+		if (hash == "" || hash == foldershare.EmptyContentHash) && files > 0 {
+			// A peer with files must not be recorded as sha256("").
+			return
+		}
 		fresh := cfg
 		if loaded, loadErr := config.LoadFile(configPath); loadErr == nil {
 			fresh = loaded
@@ -489,9 +493,11 @@ func run(configPath string) {
 			Files:     files,
 			StateHash: hash,
 		}); err != nil {
-			structuredlog.Event("warn", "metadata.peer.failed", "peer folder metadata was not saved", map[string]any{
-				"peer": peerID, "folder": folderID, "error": err.Error(),
-			})
+			if !strings.Contains(err.Error(), "DB Closed") {
+				structuredlog.Event("warn", "metadata.peer.failed", "peer folder metadata was not saved", map[string]any{
+					"peer": peerID, "folder": folderID, "error": err.Error(),
+				})
+			}
 			return
 		}
 		apiServer.UpdateState(apiStateFromConfigWithStore(fresh, configPath, configVersion, "running", metadataStore))

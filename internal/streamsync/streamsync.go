@@ -725,11 +725,11 @@ func exchangeMetadataState(codec *protocol.Codec, opts PullOptions, peerID strin
 	if err != nil {
 		return 0, false, false, err
 	}
-	if summary.StateHash == "" {
-		if opts.FolderStateHash != "" {
+	if state.EmptyFolderStateHash(summary.StateHash) {
+		if opts.FolderStateHash != "" && !state.EmptyFolderStateHash(opts.FolderStateHash) {
 			summary.StateHash = opts.FolderStateHash
-		} else {
-			summary.StateHash = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+		} else if summary.StateHash == "" {
+			summary.StateHash = state.EmptyStateHash
 		}
 	}
 	stateMsg := &protocol.MetadataState{PeerID: opts.NodeID, Folders: []protocol.MetadataFolderSummary{summaryToProtocol(summary)}}
@@ -825,6 +825,20 @@ func metadataSummaryForPeer(store PullMetadataStore, peerID string, folderID str
 	}
 	for _, summary := range vector.Folders {
 		if summary.FolderID == folderID {
+			if !state.EmptyFolderStateHash(summary.StateHash) || summary.Files > 0 || summary.Cursor == 0 {
+				return summary, nil
+			}
+			local, err := store.FolderSummary(folderID)
+			if err != nil {
+				return summary, nil
+			}
+			if !state.EmptyFolderStateHash(local.StateHash) {
+				local.Cursor = summary.Cursor
+				if summary.Files > local.Files {
+					local.Files = summary.Files
+				}
+				return local, nil
+			}
 			return summary, nil
 		}
 	}

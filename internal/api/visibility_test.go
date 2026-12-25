@@ -678,6 +678,86 @@ func TestFolderStatusStaysSyncingWhenLocalFilesAreMissing(t *testing.T) {
 	}
 }
 
+func TestEmptyPeerStateHashDoesNotFlipIdleFolderToSyncing(t *testing.T) {
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "config.json")
+	folderPath := filepath.Join(dir, "share")
+	if err := os.MkdirAll(folderPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(folderPath, "a.txt"), []byte("data"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Config{
+		NodeName: "kiki",
+		API:      config.APIConfig{Key: "secret"},
+		Folders:  []config.FolderConfig{{ID: "live-1225v2", Path: folderPath, Enabled: true, SharedWith: []string{"neko"}}},
+		Peers:    []config.PeerConfig{{ID: "neko", APIKey: "remote"}},
+	}
+	encoded, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(configPath, encoded, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	journal := filepath.Join(dir, "sync-journals", "live-1225v2.json")
+	if err := os.MkdirAll(filepath.Dir(journal), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	body := []byte("{\"cursor\":5295,\"entries\":[{\"path\":\"a.txt\",\"sha256\":\"abc\",\"size\":4,\"cursor\":5295,\"blocks\":[{\"index\":0,\"offset\":0,\"size\":4,\"hash\":\"abc\"}]}]}\n")
+	if err := os.WriteFile(journal, body, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(journal+".cursors", []byte("{\"neko\":5295}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	hash := foldershare.JournalHash(configPath, "live-1225v2")
+	server := NewServer(State{
+		NodeName:   "kiki",
+		ConfigPath: configPath,
+		FoldersState: []FolderState{{
+			ID: "live-1225v2", Status: "idle", ProgressLabel: "Up to date", SyncPercent: 100,
+			Index: FolderIndexState{Scanned: true, TotalFiles: 1, VerifiedFiles: 1},
+			Sync:  FolderSyncState{LocalCursor: 5295, LocalStateHash: hash},
+		}},
+		PeersState: []PeerState{{
+			ID: "neko", Status: "connected",
+			Metadata: PeerMetadataState{Folders: []PeerFolderMetadataStatus{{
+				FolderID: "live-1225v2", PeerCursor: 5295, PeerStateHash: emptyStateHash, LocalCursor: 5295, LocalStateHash: hash,
+			}}},
+		}},
+	}, "secret")
+
+	peerReq := httptest.NewRequest(http.MethodGet, "/v1/peers", nil)
+	peerReq.Header.Set("X-FSE-API-Key", "secret")
+	peerW := httptest.NewRecorder()
+	server.Router().ServeHTTP(peerW, peerReq)
+	var peers []PeerState
+	if err := json.Unmarshal(peerW.Body.Bytes(), &peers); err != nil {
+		t.Fatal(err)
+	}
+	if len(peers) != 1 || len(peers[0].Metadata.Folders) != 1 {
+		t.Fatalf("peers = %+v", peers)
+	}
+	folder := peers[0].Metadata.Folders[0]
+	if folder.PeerStateHash != hash || !folder.InSync {
+		t.Fatalf("empty peer hash flipped idle metadata: %+v", folder)
+	}
+
+	folderReq := httptest.NewRequest(http.MethodGet, "/v1/folders", nil)
+	folderReq.Header.Set("X-FSE-API-Key", "secret")
+	folderW := httptest.NewRecorder()
+	server.Router().ServeHTTP(folderW, folderReq)
+	var folders []FolderState
+	if err := json.Unmarshal(folderW.Body.Bytes(), &folders); err != nil {
+		t.Fatal(err)
+	}
+	if len(folders) != 1 || folders[0].ProgressLabel != "Up to date" || folders[0].SyncPercent != 100 {
+		t.Fatalf("idle folder flickered to syncing: %+v", folders)
+	}
+}
+
 func TestPinnedAdvertiseURLReplacesTheLiveStatusImmediately(t *testing.T) {
 	dir := t.TempDir()
 	configPath := filepath.Join(dir, "config.json")

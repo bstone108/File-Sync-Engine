@@ -1825,3 +1825,79 @@ func TestEmptyMetadataStateSendsTheFolderHash(t *testing.T) {
 		t.Fatalf("state hash = %q", hash)
 	}
 }
+
+type emptySHAStore struct{}
+
+func (emptySHAStore) FolderSummary(folderID string) (state.FolderSummary, error) {
+	return state.FolderSummary{FolderID: folderID, StateHash: state.EmptyStateHash}, nil
+}
+
+func (emptySHAStore) PeerStateVector(string) (state.PeerStateVector, error) {
+	return state.PeerStateVector{}, nil
+}
+
+func (emptySHAStore) ApplyPeerFolderChanges(string, state.FolderChanges) error {
+	return nil
+}
+
+func TestEmptySHAMetadataStateSendsTheFolderHash(t *testing.T) {
+	client, server := net.Pipe()
+	defer client.Close()
+	defer server.Close()
+	got := make(chan string, 1)
+	go func() {
+		codec := protocol.NewCodec(server, server)
+		msg, err := codec.Read()
+		if err != nil {
+			got <- err.Error()
+			return
+		}
+		hash := ""
+		if msg.MetadataState != nil && len(msg.MetadataState.Folders) > 0 {
+			hash = msg.MetadataState.Folders[0].StateHash
+		}
+		_ = codec.Write(protocol.Message{Type: protocol.MessageMetadataChanges, MetadataChanges: &protocol.MetadataChanges{FolderID: "docs", StateHash: hash}})
+		got <- hash
+	}()
+	_, _, _, err := exchangeMetadataState(protocol.NewCodec(client, client), PullOptions{
+		NodeID: "kiki", FolderID: "docs", MetadataStore: emptySHAStore{}, FolderStateHash: "108d797cee05",
+	}, "neko")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hash := <-got; hash != "108d797cee05" {
+		t.Fatalf("state hash = %q", hash)
+	}
+}
+
+func TestMetadataCatchupDoesNotClobberJournalPeerHashWithEmptySnapshot(t *testing.T) {
+	serverStore := state.NewJSONStore(filepath.Join(t.TempDir(), "server-state.json"))
+	clientStore := state.NewJSONStore(filepath.Join(t.TempDir(), "client-state.json"))
+	journalHash := "108d797cee05aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	if err := clientStore.SavePeerFolderState("peer-a", state.FolderSummary{FolderID: "docs", Cursor: 5295, Files: 4, StateHash: journalHash}); err != nil {
+		t.Fatal(err)
+	}
+
+	clientConn, serverConn := net.Pipe()
+	defer clientConn.Close()
+	server := NewServer(ServerConfig{NodeID: "peer-a", Folders: map[string]string{"docs": t.TempDir()}, MetadataStore: serverStore})
+	serverErr := make(chan error, 1)
+	go func() {
+		serverErr <- server.Serve(context.Background(), serverConn)
+	}()
+
+	if _, err := MetadataCatchupOnly(context.Background(), clientConn, PullOptions{NodeID: "peer-b", FolderID: "docs", MetadataStore: clientStore, FolderStateHash: journalHash}, "peer-a"); err != nil {
+		t.Fatalf("MetadataCatchupOnly: %v", err)
+	}
+	vector, err := clientStore.PeerStateVector("peer-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(vector.Folders) != 1 || vector.Folders[0].StateHash != journalHash || vector.Folders[0].Cursor != 5295 {
+		t.Fatalf("empty metadata catch-up clobbered peer hash: %+v", vector)
+	}
+	clientConn.Close()
+	if err := <-serverErr; err != nil {
+		t.Fatalf("server: %v", err)
+	}
+}

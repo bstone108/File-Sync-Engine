@@ -879,6 +879,14 @@ func (b badgerSnapshotBackend) SavePeerFolderState(peerID string, summary Folder
 		return fmt.Errorf("folder id required")
 	}
 	return b.db.Update(func(txn *badger.Txn) error {
+		var existing FolderSummary
+		item, err := txn.Get(badgerPeerStateKey(peerID, summary.FolderID))
+		if err == nil {
+			_ = item.Value(func(data []byte) error { return json.Unmarshal(data, &existing) })
+		} else if !errors.Is(err, badger.ErrKeyNotFound) {
+			return err
+		}
+		summary = preservePeerFolderSummary(existing, summary)
 		if err := badgerSetJSON(txn, badgerPeerStateKey(peerID, summary.FolderID), summary); err != nil {
 			return err
 		}
@@ -983,12 +991,19 @@ func (b badgerSnapshotBackend) ApplyPeerFolderChanges(peerID string, changes Fol
 			return fmt.Errorf("unknown peer metadata change kind %q", change.Kind)
 		}
 	}
+	if changes.ToCursor < changes.FromCursor {
+		return fmt.Errorf("peer metadata cursor rewind for %s/%s: %d -> %d", peerID, changes.FolderID, changes.FromCursor, changes.ToCursor)
+	}
+	existing := snap.PeerStates[peerID][changes.FolderID]
 	candidate.PeerCursors[peerID][changes.FolderID] = changes.ToCursor
 	summary, err := peerFolderSummary(candidate, peerID, changes.FolderID)
 	if err != nil {
 		return err
 	}
-	if summary.StateHash != changes.StateHash {
+	if hasIndexedPeerSummary(existing) && unindexedEmptySummary(summary) && len(changes.Changes) == 0 {
+		summary = existing
+		candidate.PeerCursors[peerID][changes.FolderID] = existing.Cursor
+	} else if summary.StateHash != changes.StateHash {
 		return fmt.Errorf("peer metadata state hash mismatch for %s/%s", peerID, changes.FolderID)
 	}
 	checkpoint := PeerApplyCheckpoint{FolderID: changes.FolderID, FromCursor: changes.FromCursor, ToCursor: changes.ToCursor, ChangeCount: len(changes.Changes), LastVerifiedCursor: summary.Cursor, LastVerifiedStateHash: summary.StateHash}
@@ -1033,7 +1048,7 @@ func (b badgerSnapshotBackend) ApplyPeerFolderChanges(peerID string, changes Fol
 				}
 			}
 		}
-		if err := badgerSetJSON(txn, badgerPeerCursorKey(peerID, changes.FolderID), changes.ToCursor); err != nil {
+		if err := badgerSetJSON(txn, badgerPeerCursorKey(peerID, changes.FolderID), summary.Cursor); err != nil {
 			return err
 		}
 		if err := badgerSetJSON(txn, badgerPeerStateKey(peerID, changes.FolderID), summary); err != nil {
@@ -1056,8 +1071,16 @@ func (b badgerSnapshotBackend) ReplacePeerFolderFromFullRefresh(peerID string, f
 	if summary.FolderID != folderID {
 		return fmt.Errorf("summary folder %s does not match %s", summary.FolderID, folderID)
 	}
-	checkpoint := PeerApplyCheckpoint{FolderID: folderID, FromCursor: 0, ToCursor: summary.Cursor, ChangeCount: len(manifests), LastVerifiedCursor: summary.Cursor, LastVerifiedStateHash: summary.StateHash}
 	return b.db.Update(func(txn *badger.Txn) error {
+		var existing FolderSummary
+		item, err := txn.Get(badgerPeerStateKey(peerID, folderID))
+		if err == nil {
+			_ = item.Value(func(data []byte) error { return json.Unmarshal(data, &existing) })
+		} else if !errors.Is(err, badger.ErrKeyNotFound) {
+			return err
+		}
+		summary = preservePeerFolderSummary(existing, summary)
+		checkpoint := PeerApplyCheckpoint{FolderID: folderID, FromCursor: 0, ToCursor: summary.Cursor, ChangeCount: len(manifests), LastVerifiedCursor: summary.Cursor, LastVerifiedStateHash: summary.StateHash}
 		if err := badgerDeletePeerFolderRecords(txn, peerID, folderID); err != nil {
 			return err
 		}
