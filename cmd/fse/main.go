@@ -246,6 +246,7 @@ func run(configPath string) {
 		exitCLIF("open metadata store: %v", err)
 	}
 	defer metadataStore.Close()
+	metadatastore.Bind(cfg, configPath, metadataStore)
 	metadataIdentity := metadatastore.CurrentIdentity(cfg, configPath)
 	apiServer := api.NewServer(apiStateFromConfigWithStore(cfg, configPath, configVersion, "running", metadataStore), cfg.API.Key)
 	stopSignal := daemonstop.NewSignal()
@@ -473,6 +474,15 @@ func run(configPath string) {
 		if hash == "" && files == 0 {
 			hash = foldershare.EmptyContentHash
 		}
+		fresh := cfg
+		if loaded, loadErr := config.LoadFile(configPath); loadErr == nil {
+			fresh = loaded
+		}
+		if adoptErr := metadatastore.AdoptFolders(fresh, configPath, metadataStore); adoptErr != nil {
+			structuredlog.Event("warn", "metadata.peer.failed", "runtime folder metadata was not opened", map[string]any{
+				"folder": folderID, "error": adoptErr.Error(),
+			})
+		}
 		if err := metadataStore.SavePeerFolderState(peerID, state.FolderSummary{
 			FolderID:  folderID,
 			Cursor:    uint64(cursor),
@@ -482,7 +492,9 @@ func run(configPath string) {
 			structuredlog.Event("warn", "metadata.peer.failed", "peer folder metadata was not saved", map[string]any{
 				"peer": peerID, "folder": folderID, "error": err.Error(),
 			})
+			return
 		}
+		apiServer.UpdateState(apiStateFromConfigWithStore(fresh, configPath, configVersion, "running", metadataStore))
 	})
 	discovery.SetMetadataServer(func(ctx context.Context, rw io.ReadWriteCloser) error {
 		fresh := cfg
@@ -608,6 +620,9 @@ func run(configPath string) {
 			metadataStore = daemonRuntime.MetadataStore
 			metadataStorePath = daemonRuntime.MetadataStorePath
 			metadataIdentity = daemonRuntime.MetadataIdentity
+			if adoptErr := metadatastore.AdoptFolders(cfg, configPath, metadataStore); adoptErr != nil {
+				daemonlogging.ReloadedMetadataStoreOpenFailed(adoptErr)
+			}
 			activeMonitor = daemonRuntime.Monitor
 			activeMonitorFolders = daemonRuntime.MonitorFolders
 			syncRunner = foldersync.New(syncFolders(cfg))

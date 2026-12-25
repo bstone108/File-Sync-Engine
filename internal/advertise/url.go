@@ -454,7 +454,7 @@ type hostAddr struct {
 var (
 	listHostAddrs      = defaultListHostAddrs
 	listInterfaceAddrs = defaultInterfaceAddrs
-	readFIB            = func() ([]byte, error) { return os.ReadFile("/proc/net/fib_trie") }
+	readFIB            = readFIBTrie
 	dialLocalSource    = defaultDialLocalSource
 )
 
@@ -465,20 +465,21 @@ func defaultListHostAddrs() []hostAddr {
 func defaultInterfaceAddrs(includeLoopback bool) []hostAddr {
 	ifaces, err := net.Interfaces()
 	if err != nil {
-		return nil
+		return procInterfaceAddrs(includeLoopback)
 	}
 	var out []hostAddr
 	for _, iface := range ifaces {
-		if iface.Flags&net.FlagUp == 0 {
-			continue
-		}
 		if !includeLoopback && iface.Flags&net.FlagLoopback != 0 {
 			continue
 		}
 		// Keep every other interface. Unraid's LAN address is on eth0 or br0
 		// inside a macvlan or host network, and a name filter was dropping it.
+		// A container interface can hold the LAN address before FlagUp is set.
 		addrs, err := iface.Addrs()
 		if err != nil {
+			continue
+		}
+		if iface.Flags&net.FlagUp == 0 && len(addrs) == 0 {
 			continue
 		}
 		for _, addr := range addrs {
@@ -486,6 +487,27 @@ func defaultInterfaceAddrs(includeLoopback bool) []hostAddr {
 				out = append(out, hostAddr{Name: iface.Name, IP: ip})
 			}
 		}
+	}
+	if len(out) == 0 {
+		return procInterfaceAddrs(includeLoopback)
+	}
+	return out
+}
+
+// procInterfaceAddrs reads local addresses from the FIB trie when the
+// process cannot list interfaces. Docker and Unraid containers still expose
+// /proc/net/fib_trie, including the Local table that names the container IP.
+func procInterfaceAddrs(includeLoopback bool) []hostAddr {
+	var out []hostAddr
+	for _, raw := range fibLocalIPs() {
+		ip := net.ParseIP(raw)
+		if ip == nil {
+			continue
+		}
+		if !includeLoopback && ip.IsLoopback() {
+			continue
+		}
+		out = append(out, hostAddr{Name: "fib", IP: ip})
 	}
 	return out
 }
@@ -528,14 +550,42 @@ func observedIPs() []string {
 	return ips
 }
 
+func readFIBTrie() ([]byte, error) {
+	data, err := os.ReadFile("/proc/net/fib_trie")
+	if err == nil && len(data) > 0 {
+		return data, nil
+	}
+	return os.ReadFile("/proc/self/net/fib_trie")
+}
+
 func fibLocalIPs() []string {
 	data, err := readFIB()
 	if err != nil || len(data) == 0 {
 		return nil
 	}
 	lines := strings.Split(string(data), "\n")
+	sawLocalTable := false
+	for _, line := range lines {
+		if strings.TrimSpace(line) == "Local:" {
+			sawLocalTable = true
+			break
+		}
+	}
+	inLocal := !sawLocalTable
 	var out []string
 	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "Local:" {
+			inLocal = true
+			continue
+		}
+		if trimmed == "Main:" {
+			inLocal = !sawLocalTable
+			continue
+		}
+		if !inLocal {
+			continue
+		}
 		fields := strings.Fields(line)
 		if len(fields) != 2 || fields[0] != "|--" {
 			continue

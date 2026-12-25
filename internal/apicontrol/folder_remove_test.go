@@ -53,6 +53,12 @@ func TestEverywhereRemoveLeavesFilesUntilDeleteIsRequested(t *testing.T) {
 	if _, err := os.Stat(originFile); err != nil {
 		t.Fatalf("origin file deleted without deleteFiles: %v", err)
 	}
+	if _, err := os.Stat(foldershare.JournalPath(originPath, "docs")); !os.IsNotExist(err) {
+		t.Fatal("origin journal was left behind")
+	}
+	if _, err := os.Stat(filepath.Join(filepath.Dir(originPath), "metadata", "docs.badger")); !os.IsNotExist(err) {
+		t.Fatal("origin metadata was left behind")
+	}
 	applyOffline(t, originPath, offlinePath)
 	if _, err := os.Stat(offlineFile); err != nil {
 		t.Fatalf("offline file deleted without deleteFiles: %v", err)
@@ -66,6 +72,31 @@ func TestEverywhereRemoveLeavesFilesUntilDeleteIsRequested(t *testing.T) {
 	}
 	if _, err := os.Stat(foldershare.JournalPath(offlinePath, "docs")); !os.IsNotExist(err) {
 		t.Fatal("offline journal was left behind")
+	}
+	if _, err := os.Stat(foldershare.JournalPath(offlinePath, "docs") + ".cursors"); !os.IsNotExist(err) {
+		t.Fatal("offline journal cursors were left behind")
+	}
+	if _, err := os.Stat(filepath.Join(filepath.Dir(offlinePath), "metadata", "docs.badger")); !os.IsNotExist(err) {
+		t.Fatal("offline metadata was left behind")
+	}
+}
+
+func TestLocalRemoveDeletesJournalCursorsAndMetadata(t *testing.T) {
+	configPath, dir := folderFixture(t, "docs")
+	if _, err := HandleFolderCommand(configPath, api.FolderCommandRequest{Action: "remove", ID: "docs"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "keep.txt")); err != nil {
+		t.Fatalf("local file was deleted: %v", err)
+	}
+	if _, err := os.Stat(foldershare.JournalPath(configPath, "docs")); !os.IsNotExist(err) {
+		t.Fatal("local journal was left behind")
+	}
+	if _, err := os.Stat(foldershare.JournalPath(configPath, "docs") + ".cursors"); !os.IsNotExist(err) {
+		t.Fatal("local journal cursors were left behind")
+	}
+	if _, err := os.Stat(filepath.Join(filepath.Dir(configPath), "metadata", "docs.badger")); !os.IsNotExist(err) {
+		t.Fatal("local metadata was left behind")
 	}
 }
 
@@ -120,6 +151,13 @@ func folderFixture(t *testing.T, id string) (string, string) {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(journal+".cursors", []byte("{}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	badger := filepath.Join(root, "metadata", id+".badger")
+	if err := os.MkdirAll(badger, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(badger, "MANIFEST"), []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	return configPath, dir

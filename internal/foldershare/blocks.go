@@ -70,7 +70,18 @@ func DescribeReader(r io.Reader, size int64) (string, int64, []FileBlock, error)
 	return blocksOf(r, size)
 }
 
+type cachedHash struct {
+	size   int64
+	mod    int64
+	sha    string
+	blocks []FileBlock
+}
+
+var hashCache sync.Map
+
 // InspectFile hashes path and returns its transfer block list.
+// Unchanged size and mtime reuse the previous hash so a quiet folder is not
+// re-read on every scan.
 func InspectFile(path string) (string, int64, []FileBlock, error) {
 	file, err := os.Open(path)
 	if err != nil {
@@ -81,7 +92,19 @@ func InspectFile(path string) (string, int64, []FileBlock, error) {
 	if err != nil {
 		return "", 0, nil, err
 	}
-	return blocksOf(file, info.Size())
+	mod := info.ModTime().UnixNano()
+	if cached, ok := hashCache.Load(path); ok {
+		entry := cached.(cachedHash)
+		if entry.size == info.Size() && entry.mod == mod {
+			return entry.sha, entry.size, append([]FileBlock(nil), entry.blocks...), nil
+		}
+	}
+	sha, size, blocks, err := blocksOf(file, info.Size())
+	if err != nil {
+		return "", 0, nil, err
+	}
+	hashCache.Store(path, cachedHash{size: size, mod: mod, sha: sha, blocks: append([]FileBlock(nil), blocks...)})
+	return sha, size, blocks, nil
 }
 
 func blocksOf(r io.Reader, size int64) (string, int64, []FileBlock, error) {
@@ -260,6 +283,12 @@ func downloadFile(ctx context.Context, peer config.PeerConfig, folder config.Fol
 			discardPartial(target)
 			return 0, 0, err
 		}
+		if errors.Is(err, errRemoteChanged) {
+			if next, refreshErr := refreshRemoteEntry(ctx, peer, folder.ID, entry.Path); refreshErr == nil {
+				entry = next
+				discardPartial(target)
+			}
+		}
 		last = err
 	}
 	return 0, 0, last
@@ -384,11 +413,14 @@ func ensureBlocks(ctx context.Context, peer config.PeerConfig, folderID string, 
 	if err := json.Unmarshal(body, &manifest); err != nil {
 		return entry, err
 	}
-	if manifest.BlockSize != TransferBlockSize || manifest.Size != entry.Size {
+	if manifest.BlockSize != TransferBlockSize {
 		return entry, fmt.Errorf("download %s: manifest does not match journal", entry.Path)
 	}
-	if entry.SHA256 != "" && !strings.EqualFold(manifest.SHA256, entry.SHA256) {
-		return entry, fmt.Errorf("download %s: manifest checksum mismatch", entry.Path)
+	if manifest.Size != entry.Size || (entry.SHA256 != "" && manifest.SHA256 != "" && !strings.EqualFold(manifest.SHA256, entry.SHA256)) {
+		// The file grew or was rewritten after the journal snapshot. Use the
+		// current manifest so the next block read is not capped at the old size.
+		entry.Size = manifest.Size
+		entry.SHA256 = manifest.SHA256
 	}
 	entry.Blocks = manifest.Blocks
 	return entry, nil
@@ -491,13 +523,34 @@ func subLength(blockSize, index int) int {
 	return SubBlockSize
 }
 
-func fetchWholeBlock(ctx context.Context, peer config.PeerConfig, folderID, rel string, block FileBlock) ([]byte, error) {
-	body, err := peerBytes(ctx, peer, blockURL(folderID, rel, block, -1), int64(block.Size))
+var errRemoteChanged = errors.New("remote file changed during transfer")
+
+func refreshRemoteEntry(ctx context.Context, peer config.PeerConfig, folderID, rel string) (Entry, error) {
+	body, err := peerBytes(ctx, peer, "/v1/folder-manifest?folder="+url.QueryEscape(folderID)+"&path="+url.QueryEscape(rel), 64<<20)
 	if err != nil {
+		return Entry{}, err
+	}
+	var manifest manifestBody
+	if err := json.Unmarshal(body, &manifest); err != nil {
+		return Entry{}, err
+	}
+	return Entry{Path: rel, SHA256: manifest.SHA256, Size: manifest.Size, Blocks: manifest.Blocks, Revision: 1}, nil
+}
+
+func fetchWholeBlock(ctx context.Context, peer config.PeerConfig, folderID, rel string, block FileBlock) ([]byte, error) {
+	limit := int64(block.Size)
+	if limit < TransferBlockSize {
+		limit = TransferBlockSize
+	}
+	body, err := peerBytes(ctx, peer, blockURL(folderID, rel, block, -1), limit)
+	if err != nil {
+		if strings.Contains(err.Error(), "response exceeds") {
+			return nil, errRemoteChanged
+		}
 		return nil, err
 	}
-	if !hashEquals(body, block.Hash) {
-		return nil, fmt.Errorf("download %s: block %d checksum mismatch", rel, block.Index)
+	if int64(len(body)) != int64(block.Size) || !hashEquals(body, block.Hash) {
+		return nil, errRemoteChanged
 	}
 	structuredlog.Event("info", "folder.sync.block", "block fetched", map[string]any{
 		"path": rel, "index": block.Index, "bytes": len(body), "reused": false,

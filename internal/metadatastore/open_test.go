@@ -59,6 +59,16 @@ func TestReloadIdentityChangesOnlyWhenBackendOrResolvedPathChanges(t *testing.T)
 	if !ReloadNeeded(current, moved, configPath) {
 		t.Fatal("ReloadNeeded returned false after resolved path changed")
 	}
+
+	perFolder := config.Config{
+		Metadata: config.MetadataConfig{Backend: config.MetadataBackendBadger, Path: "metadata", PerFolder: true},
+		Folders:  []config.FolderConfig{{ID: "docs", Path: "/data/docs"}},
+	}
+	before := CurrentIdentity(perFolder, configPath)
+	perFolder.Folders = append(perFolder.Folders, config.FolderConfig{ID: "live-1211a", Path: "/data/live"})
+	if !ReloadNeeded(before, perFolder, configPath) {
+		t.Fatal("ReloadNeeded returned false after a runtime folder was added")
+	}
 }
 
 func TestReloadStoreWhenIdentityChangesOpensNewStoreAndReportsNewIdentity(t *testing.T) {

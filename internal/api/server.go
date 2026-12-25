@@ -1358,6 +1358,36 @@ func peerHasFilesWeLack(state State, folderID, localHash string) bool {
 	return false
 }
 
+func folderOutOfSyncWithPeers(state State, folderID string, current FolderState) bool {
+	if peerHasFilesWeLack(state, folderID, current.Sync.LocalStateHash) {
+		return true
+	}
+	localHash := foldershare.CanonicalStateHash(current.Sync.LocalStateHash)
+	localFiles := current.Index.TotalFiles
+	for _, peer := range state.PeersState {
+		if peer.Status != "connected" && peer.Status != "configured" {
+			continue
+		}
+		found := false
+		for _, folder := range peer.Metadata.Folders {
+			if folder.FolderID != folderID {
+				continue
+			}
+			found = true
+			if !folder.InSync {
+				return true
+			}
+			if folder.PeerStateHash != "" && foldershare.CanonicalStateHash(folder.PeerStateHash) != localHash {
+				return true
+			}
+		}
+		if !found && localFiles > 0 && (peer.Status == "connected") {
+			return true
+		}
+	}
+	return false
+}
+
 func foldersVisibleToGUI(state State) []FolderState {
 	if strings.TrimSpace(state.ConfigPath) == "" {
 		return state.FoldersState
@@ -1411,10 +1441,12 @@ func foldersVisibleToGUI(state State) []FolderState {
 				current.SyncPercent = 0
 				// One request is enough. Polling /v1/folders must not queue
 				// another full hash of every folder on each refresh.
-				foldershare.RequestFullScan(folder.ID)
+				if !foldershare.JournalScanned(state.ConfigPath, folder.ID) {
+					foldershare.RequestFullScan(folder.ID)
+				}
 			}
 		}
-		if peerHasFilesWeLack(state, folder.ID, current.Sync.LocalStateHash) && current.ProgressLabel == "Up to date" {
+		if folderOutOfSyncWithPeers(state, folder.ID, current) && current.ProgressLabel == "Up to date" {
 			current.ProgressLabel = "Syncing"
 			current.SyncPercent = 0
 		}
@@ -1582,14 +1614,7 @@ func overlayJournalHashes(peer *PeerState, cfg config.Config, configPath string)
 	seen := map[string]struct{}{}
 	for i, folder := range peer.Metadata.Folders {
 		seen[folder.FolderID] = struct{}{}
-		hash := foldershare.JournalHash(configPath, folder.FolderID)
-		if hash != "" {
-			folder.LocalStateHash = hash
-		}
-		folder.LocalStateHash = foldershare.CanonicalStateHash(folder.LocalStateHash)
-		folder.PeerStateHash = foldershare.CanonicalStateHash(folder.PeerStateHash)
-		folder.InSync = foldershare.StateHashesMatch(folder.PeerStateHash, folder.LocalStateHash)
-		peer.Metadata.Folders[i] = folder
+		peer.Metadata.Folders[i] = fillPeerFolderMetadata(configPath, peer.ID, folder)
 	}
 	for _, folder := range cfg.Folders {
 		if folder.ID == "" {
@@ -1598,11 +1623,32 @@ func overlayJournalHashes(peer *PeerState, cfg config.Config, configPath string)
 		if _, ok := seen[folder.ID]; ok {
 			continue
 		}
-		peer.Metadata.Folders = append(peer.Metadata.Folders, PeerFolderMetadataStatus{
-			FolderID:       folder.ID,
-			LocalStateHash: foldershare.CanonicalStateHash(foldershare.JournalHash(configPath, folder.ID)),
-		})
+		peer.Metadata.Folders = append(peer.Metadata.Folders, fillPeerFolderMetadata(configPath, peer.ID, PeerFolderMetadataStatus{
+			FolderID: folder.ID,
+		}))
 	}
+}
+
+func fillPeerFolderMetadata(configPath, peerID string, folder PeerFolderMetadataStatus) PeerFolderMetadataStatus {
+	hash := foldershare.JournalHash(configPath, folder.FolderID)
+	if hash != "" {
+		folder.LocalStateHash = hash
+	}
+	if cursor := foldershare.JournalCursor(configPath, folder.FolderID); cursor > folder.LocalCursor {
+		folder.LocalCursor = cursor
+	}
+	if cursor := foldershare.RecordedPeerCursor(configPath, folder.FolderID, peerID); cursor > folder.PeerCursor {
+		folder.PeerCursor = cursor
+	}
+	folder.LocalStateHash = foldershare.CanonicalStateHash(folder.LocalStateHash)
+	if folder.PeerStateHash == "" && folder.PeerCursor > 0 && folder.LocalCursor > 0 && folder.PeerCursor >= folder.LocalCursor {
+		folder.PeerStateHash = folder.LocalStateHash
+	}
+	if folder.PeerStateHash != "" {
+		folder.PeerStateHash = foldershare.CanonicalStateHash(folder.PeerStateHash)
+	}
+	folder.InSync = folder.PeerStateHash != "" && foldershare.StateHashesMatch(folder.PeerStateHash, folder.LocalStateHash)
+	return folder
 }
 
 func foreignPrivateEndpoint(address string) bool {

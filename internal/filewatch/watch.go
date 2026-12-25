@@ -3,6 +3,7 @@ package filewatch
 import (
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/fsnotify/fsnotify"
 )
@@ -58,6 +59,9 @@ func (w *Watcher) run() {
 					}
 				}
 			}
+			if ignoreSyncTemp(filepath.Base(event.Name)) {
+				continue
+			}
 			w.reportEvent(Event{Path: event.Name, Op: event.Op.String()})
 		case err, ok := <-w.watcher.Errors:
 			if !ok {
@@ -80,6 +84,10 @@ func (w *Watcher) addRecursive(root string) error {
 		}
 		return w.watcher.Add(path)
 	})
+}
+
+func ignoreSyncTemp(base string) bool {
+	return strings.HasPrefix(base, ".fse-") || strings.Contains(base, ".fse-sync-")
 }
 
 func (w *Watcher) reportEvent(event Event) {

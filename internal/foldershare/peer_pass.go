@@ -383,7 +383,9 @@ func runPeerSync(ctx context.Context, cfg config.Config, configPath string, fold
 	}
 	live := false
 	touched := map[string]bool{}
-	noteFolderActive(configPath, folder.ID)
+	if folderDiscarded(configPath, folder.ID) {
+		return false, touched
+	}
 	for _, peer := range peersFor(cfg, configPath, folder) {
 		if ctx.Err() != nil {
 			return live, touched

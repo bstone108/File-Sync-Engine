@@ -6,9 +6,21 @@ import (
 	"filesyncengine/internal/block"
 )
 
+func (b perFolderBadgerBackend) snapshotStores() map[string]JSONStore {
+	if b.mu != nil {
+		b.mu.RLock()
+		defer b.mu.RUnlock()
+	}
+	out := make(map[string]JSONStore, len(b.stores))
+	for id, store := range b.stores {
+		out[id] = store
+	}
+	return out
+}
+
 func (b perFolderBadgerBackend) Load() (snapshot, error) {
 	merged := snapshot{Folders: map[string]map[string]block.Manifest{}}
-	for _, store := range b.stores {
+	for _, store := range b.snapshotStores() {
 		child, err := store.load()
 		if err != nil {
 			return snapshot{}, err
@@ -20,7 +32,7 @@ func (b perFolderBadgerBackend) Load() (snapshot, error) {
 
 func (b perFolderBadgerBackend) Save(snap snapshot) error {
 	normalized := normalizeLoadedSnapshot(snap)
-	for folderID, store := range b.stores {
+	for folderID, store := range b.snapshotStores() {
 		if err := store.save(snapshotForFolder(normalized, folderID)); err != nil {
 			return fmt.Errorf("save per-folder metadata %s: %w", folderID, err)
 		}
@@ -29,18 +41,23 @@ func (b perFolderBadgerBackend) Save(snap snapshot) error {
 }
 
 func (b perFolderBadgerBackend) Close() error {
+	if b.mu != nil {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+	}
 	var firstErr error
-	for _, store := range b.stores {
+	for id, store := range b.stores {
 		if err := store.Close(); err != nil && firstErr == nil {
 			firstErr = err
 		}
+		delete(b.stores, id)
 	}
 	return firstErr
 }
 
 func (b perFolderBadgerBackend) FindBlocks(size int, hash []byte) ([]BlockRef, error) {
 	refs := make([]BlockRef, 0)
-	for folderID, store := range b.stores {
+	for folderID, store := range b.snapshotStores() {
 		matches, err := store.FindBlocks(size, hash)
 		if err != nil {
 			return nil, fmt.Errorf("find per-folder metadata blocks %s: %w", folderID, err)
@@ -51,8 +68,9 @@ func (b perFolderBadgerBackend) FindBlocks(size int, hash []byte) ([]BlockRef, e
 }
 
 func (b perFolderBadgerBackend) ListBlockRefs(folderID string) ([]BlockRef, error) {
+	stores := b.snapshotStores()
 	if folderID != "" {
-		store, ok := b.stores[folderID]
+		store, ok := stores[folderID]
 		if !ok {
 			return nil, nil
 		}
@@ -63,7 +81,7 @@ func (b perFolderBadgerBackend) ListBlockRefs(folderID string) ([]BlockRef, erro
 		return sortBlockRefs(refs), nil
 	}
 	refs := make([]BlockRef, 0)
-	for currentFolderID, store := range b.stores {
+	for currentFolderID, store := range stores {
 		folderRefs, err := store.ListBlockRefs(currentFolderID)
 		if err != nil {
 			return nil, fmt.Errorf("list per-folder metadata block refs %s: %w", currentFolderID, err)

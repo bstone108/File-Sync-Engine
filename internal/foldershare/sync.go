@@ -169,6 +169,24 @@ func JournalPath(configPath, folderID string) string {
 	return filepath.Join(filepath.Dir(configPath), "sync-journals", safeID(folderID)+".json")
 }
 
+// JournalCursor is the local journal cursor after the last scan or apply.
+func JournalCursor(configPath, folderID string) uint64 {
+	stored, err := loadJournalFile(configPath, folderID)
+	if err != nil || stored.Cursor < 0 {
+		return 0
+	}
+	return uint64(stored.Cursor)
+}
+
+// RecordedPeerCursor is the last remote journal cursor stored for peerID.
+func RecordedPeerCursor(configPath, folderID, peerID string) uint64 {
+	cursor := peerCursor(configPath, folderID, peerID)
+	if cursor < 0 {
+		return 0
+	}
+	return uint64(cursor)
+}
+
 var discardedFolders sync.Map
 
 func folderKey(configPath, folderID string) string {
@@ -194,7 +212,21 @@ func DiscardFolder(configPath, folderID string) {
 	clearPeerCursors(configPath, folderID)
 }
 
+func folderDiscarded(configPath, folderID string) bool {
+	_, discarded := discardedFolders.Load(folderKey(configPath, folderID))
+	return discarded
+}
+
 func noteFolderActive(configPath, folderID string) {
+	// A scan or peer pass that started before removal must not revive a
+	// discarded journal. Re-adding the folder calls AllowFolder.
+	if folderDiscarded(configPath, folderID) {
+		return
+	}
+}
+
+// AllowFolder lets a folder that was added again write its journal.
+func AllowFolder(configPath, folderID string) {
 	discardedFolders.Delete(folderKey(configPath, folderID))
 }
 
@@ -208,6 +240,9 @@ func journalSnapshot(configPath, folderID string) string {
 }
 
 func reconcileFolder(cfg config.Config, configPath string, folder config.FolderConfig) error {
+	if folderDiscarded(configPath, folder.ID) {
+		return nil
+	}
 	mu := journalLock(configPath, folder.ID)
 	mu.Lock()
 	defer mu.Unlock()
@@ -292,7 +327,7 @@ func absorbPaths(root, origin string, byPath map[string]Entry, paths []string) e
 			}
 			rel = filepath.ToSlash(next)
 		}
-		if !safeRel(rel) {
+		if !safeRel(rel) || ignoreSyncTemp(filepath.Base(rel)) {
 			continue
 		}
 		target, ok := safeJoin(root, rel)
@@ -311,6 +346,9 @@ func absorbPaths(root, origin string, byPath map[string]Entry, paths []string) e
 		}
 		hash, size, blocks, err := InspectFile(target)
 		if err != nil {
+			if os.IsNotExist(err) || errors.Is(err, os.ErrNotExist) {
+				continue
+			}
 			return err
 		}
 		noteLocalFile(byPath, rel, origin, hash, size, blocks)
@@ -644,14 +682,13 @@ func scanFolder(folderID, root string) (map[string]scanned, error) {
 	seen := 0
 	err = filepath.Walk(root, func(path string, info os.FileInfo, walkErr error) error {
 		if walkErr != nil {
+			if os.IsNotExist(walkErr) || errors.Is(walkErr, os.ErrNotExist) {
+				return nil
+			}
 			return walkErr
 		}
 		if info.IsDir() {
 			return nil
-		}
-		seen++
-		if seen%32 == 0 && scanYield(folderID) {
-			return errScanYield
 		}
 		rel, err := filepath.Rel(root, path)
 		if err != nil {
@@ -659,11 +696,18 @@ func scanFolder(folderID, root string) (map[string]scanned, error) {
 		}
 		rel = filepath.ToSlash(rel)
 		base := filepath.Base(rel)
-		if !safeRel(rel) || strings.HasPrefix(base, ".fse-") || strings.Contains(base, ".fse-sync-") {
+		if ignoreSyncTemp(base) || !safeRel(rel) {
 			return nil
+		}
+		seen++
+		if seen%32 == 0 && scanYield(folderID) {
+			return errScanYield
 		}
 		hash, size, blocks, err := InspectFile(path)
 		if err != nil {
+			if os.IsNotExist(err) || errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
 			return err
 		}
 		out[rel] = scanned{sha: hash, size: size, blocks: blocks}
@@ -1017,6 +1061,10 @@ func sortEntries(entries []Entry) {
 			j--
 		}
 	}
+}
+
+func ignoreSyncTemp(base string) bool {
+	return strings.HasPrefix(base, ".fse-") || strings.Contains(base, ".fse-sync-")
 }
 
 func safeRel(rel string) bool {

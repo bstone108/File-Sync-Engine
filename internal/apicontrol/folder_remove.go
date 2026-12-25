@@ -93,7 +93,7 @@ func applyOneFolderCommand(configPath string, cfg config.Config, command configs
 			return "skipped", err.Error()
 		}
 	} else {
-		foldershare.DiscardFolder(configPath, command.FolderID)
+		configops.CleanupFolderState(configPath, cfg, command.FolderID)
 	}
 	return status, detail
 }
