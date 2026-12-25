@@ -800,18 +800,31 @@ func routeInterfaceChoice(ips []string) string {
 	if ifaceName == "" || len(ips) == 0 {
 		return ""
 	}
-	iface, err := net.InterfaceByName(ifaceName)
-	if err != nil {
-		return ""
-	}
 	onIface := map[string]struct{}{}
-	addrs, err := iface.Addrs()
-	if err != nil {
-		return ""
+	for _, addr := range listHostAddrs() {
+		if addr.Name == ifaceName && addr.IP != nil {
+			onIface[addr.IP.String()] = struct{}{}
+			if v4 := addr.IP.To4(); v4 != nil {
+				onIface[v4.String()] = struct{}{}
+			}
+		}
 	}
-	for _, addr := range addrs {
-		if ip := addrIP(addr); ip != nil {
-			onIface[ip.String()] = struct{}{}
+	if len(onIface) == 0 {
+		iface, err := net.InterfaceByName(ifaceName)
+		if err != nil {
+			return ""
+		}
+		addrs, err := iface.Addrs()
+		if err != nil {
+			return ""
+		}
+		for _, addr := range addrs {
+			if ip := addrIP(addr); ip != nil {
+				onIface[ip.String()] = struct{}{}
+				if v4 := ip.To4(); v4 != nil {
+					onIface[v4.String()] = struct{}{}
+				}
+			}
 		}
 	}
 	var matches []string
@@ -822,6 +835,12 @@ func routeInterfaceChoice(ips []string) string {
 		}
 		if _, ok := onIface[ip.String()]; ok {
 			matches = append(matches, ip.String())
+			continue
+		}
+		if v4 := ip.To4(); v4 != nil {
+			if _, ok := onIface[v4.String()]; ok {
+				matches = append(matches, v4.String())
+			}
 		}
 	}
 	return firstDetected(matches)

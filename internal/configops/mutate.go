@@ -56,6 +56,7 @@ func AddFolder(path, id, folderPath, mode string) error {
 	if err := cfg.Validate(); err != nil {
 		return err
 	}
+	foldershare.AllowFolder(path, id)
 	return save(path, cfg)
 }
 
@@ -119,6 +120,7 @@ func AddFolderShared(path, id, folderPath, mode string, sharedWith []string) err
 	if err := cfg.Validate(); err != nil {
 		return err
 	}
+	foldershare.AllowFolder(path, id)
 	return save(path, cfg)
 }
 
@@ -458,8 +460,16 @@ func RemoveFolder(path, id string) error {
 	return fmt.Errorf("folder %q not found", id)
 }
 
+// CleanupFolderState deletes a folder's journal, cursors, and metadata.
+// User files stay. The live Badger handle is closed first so the database
+// cannot rewrite the directory after it is removed.
+func CleanupFolderState(configPath string, cfg config.Config, id string) {
+	removeFolderState(configPath, cfg, id)
+}
+
 func removeFolderState(configPath string, cfg config.Config, id string) {
 	foldershare.DiscardFolder(configPath, id)
+	metadatastore.ReleaseFolder(id)
 	_ = os.RemoveAll(metadatastore.ConfiguredFolderStorePath(cfg, configPath, id))
 	dir := filepath.Dir(configPath)
 	meta := strings.TrimSpace(cfg.Metadata.Path)

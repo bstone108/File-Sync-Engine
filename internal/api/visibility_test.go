@@ -171,6 +171,120 @@ func TestPeerMetadataListsEverySharedFolder(t *testing.T) {
 	}
 }
 
+func TestRuntimeFolderMetadataConvergesWhenHashesMatch(t *testing.T) {
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "config.json")
+	cfg := config.Config{
+		NodeName: "kiki",
+		API:      config.APIConfig{Key: "secret"},
+		Folders:  []config.FolderConfig{{ID: "live-1211a", Path: "/data/live", Enabled: true}},
+		Peers:    []config.PeerConfig{{ID: "neko", APIKey: "remote"}},
+	}
+	encoded, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(configPath, encoded, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	journal := filepath.Join(dir, "sync-journals", "live-1211a.json")
+	if err := os.MkdirAll(filepath.Dir(journal), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	body := []byte("{\"cursor\":4,\"entries\":[{\"path\":\"a.txt\",\"sha256\":\"abc\",\"size\":4,\"cursor\":4,\"blocks\":[{\"index\":0,\"offset\":0,\"size\":4,\"hash\":\"abc\"}]}]}\n")
+	if err := os.WriteFile(journal, body, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(journal+".cursors", []byte("{\"neko\":4}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	hash := foldershare.JournalHash(configPath, "live-1211a")
+	server := NewServer(State{
+		NodeName:   "kiki",
+		ConfigPath: configPath,
+		PeersState: []PeerState{{
+			ID: "neko", Status: "connected",
+			Metadata: PeerMetadataState{Folders: []PeerFolderMetadataStatus{{
+				FolderID: "live-1211a", PeerCursor: 4, PeerStateHash: hash, LocalStateHash: hash,
+			}}},
+		}},
+	}, "secret")
+	req := httptest.NewRequest(http.MethodGet, "/v1/peers", nil)
+	req.Header.Set("X-FSE-API-Key", "secret")
+	w := httptest.NewRecorder()
+	server.Router().ServeHTTP(w, req)
+	var peers []PeerState
+	if err := json.Unmarshal(w.Body.Bytes(), &peers); err != nil {
+		t.Fatal(err)
+	}
+	if len(peers) != 1 || len(peers[0].Metadata.Folders) != 1 {
+		t.Fatalf("peers = %+v", peers)
+	}
+	folder := peers[0].Metadata.Folders[0]
+	if folder.PeerCursor != 4 || folder.PeerStateHash != hash || folder.LocalStateHash != hash || !folder.InSync {
+		t.Fatalf("runtime folder metadata = %+v", folder)
+	}
+}
+
+func TestFolderStatusIsNotUpToDateWhenPeerCountsDiffer(t *testing.T) {
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "config.json")
+	folderPath := filepath.Join(dir, "share")
+	if err := os.MkdirAll(folderPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(folderPath, "a.txt"), []byte("abc"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Config{
+		NodeName: "kiki",
+		API:      config.APIConfig{Key: "secret"},
+		Folders:  []config.FolderConfig{{ID: "docs", Path: folderPath, Enabled: true, SharedWith: []string{"neko"}}},
+		Peers:    []config.PeerConfig{{ID: "neko", APIKey: "remote"}},
+	}
+	encoded, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(configPath, encoded, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	journal := filepath.Join(dir, "sync-journals", "docs.json")
+	if err := os.MkdirAll(filepath.Dir(journal), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	body := []byte("{\"entries\":[{\"path\":\"a.txt\",\"sha256\":\"abc\",\"size\":4,\"blocks\":[{\"index\":0,\"offset\":0,\"size\":4,\"hash\":\"abc\"}]}]}\n")
+	if err := os.WriteFile(journal, body, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	hash := foldershare.JournalHash(configPath, "docs")
+	server := NewServer(State{
+		ConfigPath: configPath,
+		FoldersState: []FolderState{{
+			ID: "docs", ProgressLabel: "Up to date", SyncPercent: 100,
+			Index: FolderIndexState{TotalFiles: 1, VerifiedFiles: 1, KnownBlocks: 1},
+			Sync:  FolderSyncState{LocalStateHash: hash},
+		}},
+		PeersState: []PeerState{{
+			ID: "neko", Status: "connected",
+			Metadata: PeerMetadataState{Folders: []PeerFolderMetadataStatus{{
+				FolderID: "docs", LocalStateHash: hash, PeerStateHash: "ffff", InSync: false,
+			}}},
+		}},
+	}, "secret")
+	req := httptest.NewRequest(http.MethodGet, "/v1/folders", nil)
+	req.Header.Set("X-FSE-API-Key", "secret")
+	w := httptest.NewRecorder()
+	server.Router().ServeHTTP(w, req)
+	var folders []FolderState
+	if err := json.Unmarshal(w.Body.Bytes(), &folders); err != nil {
+		t.Fatal(err)
+	}
+	if len(folders) != 1 || folders[0].ProgressLabel == "Up to date" {
+		t.Fatalf("folder status = %+v", folders)
+	}
+}
+
 func TestPeersRouteOmitsSelfStaleAndRemoved(t *testing.T) {
 	nat.DefaultPaths.Reset()
 	t.Cleanup(nat.DefaultPaths.Reset)

@@ -1329,6 +1329,45 @@ func TestPerFolderAggregateBlockLookupDoesNotRequireSnapshotLoad(t *testing.T) {
 	}
 }
 
+func TestPerFolderStoreOpensARuntimeFolderAndSavesPeerState(t *testing.T) {
+	root := t.TempDir()
+	store, err := NewPerFolderBadgerStore(map[string]string{
+		"docs": filepath.Join(root, "docs.badger"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := store.OpenFolder("live-1211a", filepath.Join(root, "live-1211a.badger")); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SavePeerFolderState("neko", FolderSummary{FolderID: "live-1211a", Cursor: 4, Files: 2, StateHash: "abc"}); err != nil {
+		t.Fatal(err)
+	}
+	statuses, err := store.PeerFolderStatuses("neko")
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, status := range statuses {
+		if status.FolderID == "live-1211a" && status.PeerCursor == 4 && status.PeerStateHash == "abc" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("runtime folder peer state missing: %+v", statuses)
+	}
+	if err := store.CloseFolder("live-1211a"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(filepath.Join(root, "live-1211a.badger")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "live-1211a.badger")); !os.IsNotExist(err) {
+		t.Fatal("closed runtime folder database remained on disk")
+	}
+}
+
 func TestPerFolderBadgerStoreFindsBlocksByContentHashAcrossFolders(t *testing.T) {
 	root := t.TempDir()
 	store, err := NewPerFolderBadgerStore(map[string]string{

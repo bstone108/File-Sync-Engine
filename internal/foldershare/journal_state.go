@@ -56,7 +56,7 @@ func Wake() {
 // NoteChanged records one filesystem path so the next reconcile hashes that
 // path instead of the whole folder.
 func NoteChanged(folderID, path string) {
-	if folderID == "" || path == "" {
+	if folderID == "" || path == "" || ignoreSyncTemp(filepath.Base(path)) {
 		return
 	}
 	journalMu.Lock()
@@ -268,7 +268,7 @@ func peerCursor(configPath, folderID, peerID string) int64 {
 }
 
 func rememberPeerCursor(configPath, folderID, peerID string, cursor int64) {
-	if cursor <= 0 || peerID == "" {
+	if cursor <= 0 || peerID == "" || folderDiscarded(configPath, folderID) {
 		return
 	}
 	key := cursorKey(configPath, folderID, peerID)

@@ -261,3 +261,48 @@ func sliceBlock(payload []byte, index, blockSize, sub, subSize int) []byte {
 	}
 	return payload[start:end]
 }
+
+func TestDownloadRetriesWhenTheRemoteFileGrows(t *testing.T) {
+	previous := fileRetryBackoff
+	fileRetryBackoff = []time.Duration{time.Millisecond}
+	t.Cleanup(func() { fileRetryBackoff = previous })
+
+	first := []byte("1234567")
+	grown := []byte("1234567-and-more")
+	journal := journalFor(t, "shared", "log.txt", first)
+	var servedGrown bool
+	server, pin := pinnedServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/sync-journal":
+			http.ServeFile(w, r, journal)
+		case "/v1/folder-manifest":
+			payload := first
+			if servedGrown {
+				payload = grown
+			}
+			entry := entryFor("log.txt", payload)
+			_ = json.NewEncoder(w).Encode(manifestBody{SHA256: entry.SHA256, Size: entry.Size, BlockSize: TransferBlockSize, Blocks: entry.Blocks})
+		case "/v1/folder-block":
+			payload := first
+			if !servedGrown {
+				payload = grown
+				servedGrown = true
+			} else {
+				payload = grown
+			}
+			serveBlockPayload(w, r, payload)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+
+	localRoot := t.TempDir()
+	Reconcile(localConfig(localRoot, server.URL, pin), filepath.Join(t.TempDir(), "local.json"), nil)
+	got, err := os.ReadFile(filepath.Join(localRoot, "log.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != string(grown) {
+		t.Fatalf("synced %q, want the grown file", got)
+	}
+}

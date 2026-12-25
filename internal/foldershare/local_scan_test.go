@@ -262,6 +262,35 @@ func TestFileFailureBackoffLetsTheJournalContinue(t *testing.T) {
 	clearFileFailure("live", "mid.bin")
 }
 
+func TestScanIgnoresSyncTempFilesAndMissingPaths(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "keep.txt"), []byte("keep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "n-del.bin.fse-sync-state"), []byte("{}"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "n-del.bin.fse-sync-tmp"), []byte("partial"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	seen, err := scanFolder("live", root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := seen["keep.txt"]; !ok {
+		t.Fatalf("scanned = %+v", seen)
+	}
+	if _, ok := seen["n-del.bin.fse-sync-state"]; ok {
+		t.Fatal("temp state file was indexed")
+	}
+	if err := os.Remove(filepath.Join(root, "n-del.bin.fse-sync-state")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := scanFolder("live", root); err != nil {
+		t.Fatalf("missing temp file failed the scan: %v", err)
+	}
+}
+
 func TestDeferredLogDoesNotRepeatForTheSameFolder(t *testing.T) {
 	var buf bytes.Buffer
 	previous := log.Writer()

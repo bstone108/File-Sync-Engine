@@ -131,6 +131,41 @@ func TestStalePinWarningIsOnceUntilTheAddressChanges(t *testing.T) {
 	}
 }
 
+func TestContainerLANDetectedWhenInterfacesAreHidden(t *testing.T) {
+	previousAddrs := listHostAddrs
+	previousRoute := readRouteTable
+	previousFIB := readFIB
+	previousDial := dialLocalSource
+	listHostAddrs = func() []hostAddr { return nil }
+	readRouteTable = func() ([]byte, error) {
+		return []byte("Iface Destination Gateway Flags RefCnt Use Metric Mask MTU Window IRTT\neth0 00000000 0101A8C0 0003 0 0 0 00000000 0 0 0\n"), nil
+	}
+	readFIB = func() ([]byte, error) {
+		return []byte("Main:\n  +-- 0.0.0.0/0\nLocal:\n  +-- 192.168.86.0/24\n     |-- 192.168.86.15\n        /32 host LOCAL\n     |-- 192.168.86.255\n        /32 link BROADCAST\n"), nil
+	}
+	dialLocalSource = func(net.IP) net.IP { return nil }
+	t.Cleanup(func() {
+		listHostAddrs = previousAddrs
+		readRouteTable = previousRoute
+		readFIB = previousFIB
+		dialLocalSource = previousDial
+	})
+	if got := DetectHost(); got != "192.168.86.15" {
+		t.Fatalf("detected = %q", got)
+	}
+	cfg := config.Config{API: config.APIConfig{
+		Listen: "0.0.0.0:22420", Key: "secret",
+		AdvertiseURL: "https://192.168.86.154:22420", AdvertisePinned: true,
+	}}
+	got, err := ResolveWithHost(cfg, "", DetectHost())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != "https://192.168.86.15:22420" {
+		t.Fatalf("advertise URL = %s", got)
+	}
+}
+
 func TestBridgeNamedInterfaceStillDetectsTheLAN(t *testing.T) {
 	previousAddrs := listHostAddrs
 	previousRoute := readRouteTable

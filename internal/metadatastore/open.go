@@ -3,7 +3,9 @@ package metadatastore
 import (
 	"fmt"
 	"path/filepath"
+	"sort"
 	"strings"
+	"sync"
 
 	"filesyncengine/internal/config"
 	"filesyncengine/internal/state"
@@ -49,10 +51,81 @@ func OpenFolder(cfg config.Config, configPath string, folderID string) (state.JS
 type Identity struct {
 	Backend config.MetadataBackend
 	Path    string
+	Folders string
 }
 
 func CurrentIdentity(cfg config.Config, configPath string) Identity {
-	return Identity{Backend: EffectiveBackend(cfg), Path: ConfiguredStorePath(cfg, configPath)}
+	id := Identity{Backend: EffectiveBackend(cfg), Path: ConfiguredStorePath(cfg, configPath)}
+	if cfg.Metadata.PerFolder {
+		id.Folders = folderIdentity(cfg)
+	}
+	return id
+}
+
+func folderIdentity(cfg config.Config) string {
+	ids := make([]string, 0, len(cfg.Folders))
+	for _, folder := range cfg.Folders {
+		if folder.ID == "" {
+			continue
+		}
+		ids = append(ids, folder.ID)
+	}
+	sort.Strings(ids)
+	return strings.Join(ids, ",")
+}
+
+var live struct {
+	mu    sync.Mutex
+	store state.JSONStore
+	cfg   config.Config
+	path  string
+}
+
+// Bind remembers the daemon's open metadata store so a folder removal can
+// close that folder's Badger database before the files are deleted.
+func Bind(cfg config.Config, configPath string, store state.JSONStore) {
+	live.mu.Lock()
+	live.store = store
+	live.cfg = cfg
+	live.path = configPath
+	live.mu.Unlock()
+}
+
+// ReleaseFolder closes a live per-folder database. A closed database can be
+// deleted; an open one recreates files after RemoveAll.
+func ReleaseFolder(folderID string) {
+	live.mu.Lock()
+	store := live.store
+	live.mu.Unlock()
+	if folderID == "" {
+		return
+	}
+	_ = store.CloseFolder(folderID)
+}
+
+// AdoptFolders opens databases for folders added at runtime and closes
+// databases for folders that left the config.
+func AdoptFolders(cfg config.Config, configPath string, store state.JSONStore) error {
+	Bind(cfg, configPath, store)
+	if !cfg.Metadata.PerFolder {
+		return nil
+	}
+	want := map[string]struct{}{}
+	for _, folder := range cfg.Folders {
+		if folder.ID == "" {
+			continue
+		}
+		want[folder.ID] = struct{}{}
+		if err := store.OpenFolder(folder.ID, ConfiguredFolderStorePath(cfg, configPath, folder.ID)); err != nil {
+			return err
+		}
+	}
+	for _, id := range store.FolderIDs() {
+		if _, ok := want[id]; !ok {
+			_ = store.CloseFolder(id)
+		}
+	}
+	return nil
 }
 
 type ConfigLoader func(path string) (config.Config, error)
@@ -68,7 +141,7 @@ func CompactionStatePath(configPath string, load ConfigLoader) string {
 
 func ReloadNeeded(current Identity, next config.Config, configPath string) bool {
 	nextIdentity := CurrentIdentity(next, configPath)
-	return current.Backend != nextIdentity.Backend || current.Path != nextIdentity.Path
+	return current.Backend != nextIdentity.Backend || current.Path != nextIdentity.Path || current.Folders != nextIdentity.Folders
 }
 
 type Opener func(config.Config, string) (state.JSONStore, string, error)

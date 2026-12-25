@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"sync"
 
 	"github.com/dgraph-io/badger/v4"
 
@@ -40,6 +41,7 @@ type badgerSnapshotBackend struct {
 }
 
 type perFolderBadgerBackend struct {
+	mu     *sync.RWMutex
 	stores map[string]JSONStore
 }
 
@@ -358,7 +360,7 @@ func NewBadgerStore(path string) (JSONStore, error) {
 }
 
 func NewPerFolderBadgerStore(paths map[string]string) (JSONStore, error) {
-	backend := perFolderBadgerBackend{stores: map[string]JSONStore{}}
+	backend := perFolderBadgerBackend{mu: &sync.RWMutex{}, stores: map[string]JSONStore{}}
 	for folderID, path := range paths {
 		store, err := NewBadgerStore(path)
 		if err != nil {
@@ -368,6 +370,65 @@ func NewPerFolderBadgerStore(paths map[string]string) (JSONStore, error) {
 		backend.stores[folderID] = store
 	}
 	return JSONStore{backend: backend}, nil
+}
+
+// OpenFolder adds one per-folder Badger database to a live aggregate store.
+// A folder added at runtime is otherwise missing from peer metadata until restart.
+func (s JSONStore) OpenFolder(folderID, path string) error {
+	backend, ok := s.backend.(perFolderBadgerBackend)
+	if !ok || folderID == "" || path == "" {
+		return nil
+	}
+	if backend.mu != nil {
+		backend.mu.Lock()
+		defer backend.mu.Unlock()
+	}
+	if _, exists := backend.stores[folderID]; exists {
+		return nil
+	}
+	store, err := NewBadgerStore(path)
+	if err != nil {
+		return err
+	}
+	backend.stores[folderID] = store
+	return nil
+}
+
+// CloseFolder closes and forgets one per-folder Badger database so its files
+// can be deleted. Other folders stay open.
+func (s JSONStore) CloseFolder(folderID string) error {
+	backend, ok := s.backend.(perFolderBadgerBackend)
+	if !ok || folderID == "" {
+		return nil
+	}
+	if backend.mu != nil {
+		backend.mu.Lock()
+		defer backend.mu.Unlock()
+	}
+	store, ok := backend.stores[folderID]
+	if !ok {
+		return nil
+	}
+	delete(backend.stores, folderID)
+	return store.Close()
+}
+
+// FolderIDs returns the per-folder databases currently open. A single-store
+// backend returns nil.
+func (s JSONStore) FolderIDs() []string {
+	backend, ok := s.backend.(perFolderBadgerBackend)
+	if !ok {
+		return nil
+	}
+	if backend.mu != nil {
+		backend.mu.RLock()
+		defer backend.mu.RUnlock()
+	}
+	ids := make([]string, 0, len(backend.stores))
+	for id := range backend.stores {
+		ids = append(ids, id)
+	}
+	return ids
 }
 
 type ImportResult struct {

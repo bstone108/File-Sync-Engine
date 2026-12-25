@@ -57,6 +57,9 @@ func TestRemoveFolderDeletesJournalAndMetadata(t *testing.T) {
 	if err := os.WriteFile(journal, []byte("{}\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(journal+".cursors", []byte("{}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(journal+".tmp", []byte("partial"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -79,6 +82,9 @@ func TestRemoveFolderDeletesJournalAndMetadata(t *testing.T) {
 	}
 	if _, err := os.Stat(journal + ".tmp"); !os.IsNotExist(err) {
 		t.Fatalf("journal temp still present: %v", err)
+	}
+	if _, err := os.Stat(journal + ".cursors"); !os.IsNotExist(err) {
+		t.Fatalf("journal cursors still present: %v", err)
 	}
 	if _, err := os.Stat(badger); !os.IsNotExist(err) {
 		t.Fatalf("metadata still present: %v", err)

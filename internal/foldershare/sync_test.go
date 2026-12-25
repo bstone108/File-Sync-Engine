@@ -167,7 +167,7 @@ func TestDiscardFolderRemovesTheJournalAndBlocksRewrite(t *testing.T) {
 	if _, err := os.Stat(journal); !os.IsNotExist(err) {
 		t.Fatalf("discarded journal was rewritten: %v", err)
 	}
-	noteFolderActive(configPath, "photos")
+	AllowFolder(configPath, "photos")
 }
 
 func TestDeleteDropsThePartialDownload(t *testing.T) {
